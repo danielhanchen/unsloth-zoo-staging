@@ -443,6 +443,42 @@ def get_chat_template_parts(tokenizer):
         if shared.strip() and shared not in instr_gap and all(shared in g for g in _resp_gaps):
             response_part = shared
 
+    # Per-part templates (Inkling, Muse Glimmer) miss reasoning and tool-call parts unless the marker is cut back to asst_header.
+    # gpt-oss keeps its final-channel marker: train_on_responses_only handles its tool calls.
+    if response_part != asst_header and response_part.startswith(asst_header) and "<|channel|>" not in response_part:
+        _fn = "fnPROBE8w"
+        try:
+            _call = render_tok.apply_chat_template(
+                [{"role": "user", "content": uwrap(U)},
+                 {"role": "assistant", "content": "",
+                  "tool_calls": [{"type": "function", "function": {"name": _fn, "arguments": {}}}]}],
+                tools = [{"type": "function", "function": {
+                    "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
+                tokenize = False,
+            )
+            _call = _call[_call.rfind(U) + len(U):]
+            _before = _call[:_call.find(_fn)] if _fn in _call else ""
+            # Inkling v1 renders an empty text message before the call.
+            if asst_header and asst_header in _before: _before = _before[_before.rfind(asst_header):]
+            if _before and response_part not in _before:
+                # The shortened marker must still tell the model's messages from the user's. A special token it
+                # shares with the user marker separates turns only when that marker starts with it (no leading "\n").
+                _instr = instruction_part.lstrip()
+                def _distinct(m):
+                    lead = next((t for t in specials if m.startswith(t)), None)
+                    return not _instr.startswith(m) and \
+                        (lead is None or not _instr.startswith(lead) or instruction_part.startswith(lead))
+                if asst_header and _before.startswith(asst_header) and _distinct(asst_header):
+                    response_part = asst_header
+                else:
+                    _k = max((k for k in range(1, len(response_part))
+                              if response_part[:k] in _before and
+                              any(response_part[:k].endswith(s) for s in specials) and
+                              _distinct(response_part[:k])), default = 0)
+                    if _k: response_part = response_part[:_k]
+        except Exception:
+            pass
+
     # Only strip whitespace from header markers: do NOT strip bos here, since for some
     # tokenizers bos doubles as the turn opener (e.g. SmolLM2 bos == <|im_start|>) and
     # stripping it would leave an unanchored marker that matches inside user content.
@@ -1138,8 +1174,12 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # Tool-result role tokens (GLM-4.x <|observation|>, Phi-4-mini <|tool|>) end the assistant span like <|user|>.
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>") if t in token_ids} - boundary_first
+    # Role tokens that open another message end the assistant span: GLM-4.x <|observation|>, Phi-4-mini <|tool|>,
+    # Inkling <|message_tool|>, and Inkling's user marker opener <|message_user|>: Inkling has no eos, and a user
+    # image part misses the "<|content_text|>" marker.
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|message_tool|>") if t in token_ids}
+    if token_ids.get("<|message_user|>") == Q_first: role_stop_ids.add(Q_first)
+    role_stop_ids -= boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
 
