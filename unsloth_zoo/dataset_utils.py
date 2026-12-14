@@ -443,6 +443,64 @@ def get_chat_template_parts(tokenizer):
         if shared.strip() and shared not in instr_gap and all(shared in g for g in _resp_gaps):
             response_part = shared
 
+    # Per-part templates (Inkling, Muse Glimmer) miss reasoning and tool-call parts unless the marker is cut back to asst_header.
+    # gpt-oss keeps its final-channel marker: train_on_responses_only handles its tool calls.
+    if response_part != asst_header and response_part.startswith(asst_header) and "<|channel|>" not in response_part:
+        _fn = "fnPROBE8w"
+        try:
+            _call = render_tok.apply_chat_template(
+                [{"role": "user", "content": uwrap(U)},
+                 {"role": "assistant", "content": "",
+                  "tool_calls": [{"type": "function", "function": {"name": _fn, "arguments": {}}}]}],
+                tools = [{"type": "function", "function": {
+                    "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
+                tokenize = False,
+            )
+            _call = _call[_call.rfind(U) + len(U):]
+            _before = _call[:_call.find(_fn)] if _fn in _call else ""
+            # Inkling v1 renders an empty text message before the call.
+            if asst_header and asst_header in _before: _before = _before[_before.rfind(asst_header):]
+            if _before and response_part not in _before:
+                # The shortened marker must still tell the model's messages from the user's. A special token it
+                # shares with the user marker separates turns only when that marker starts with it (no leading "\n").
+                # It must also never open a user or tool message: checked on a rendered call, result, answer, user.
+                _instr = instruction_part.lstrip()
+                # A tool header can carry the tool's name: a name of its own keeps it apart from the call.
+                _R, _TN = "⁠RESULTPROBE5m⁠", "⁠TOOLNAMEPROBE2x⁠"
+                try:
+                    _full = render_tok.apply_chat_template(
+                        [{"role": "user", "content": uwrap(U)},
+                         {"role": "assistant", "content": "", "tool_calls": [
+                             {"type": "function", "id": "call0", "function": {"name": _fn, "arguments": {}}}]},
+                         {"role": "tool", "tool_call_id": "call0", "name": _TN, "content": _R},
+                         {"role": "assistant", "content": awrap(A)}, {"role": "user", "content": uwrap(U)}],
+                        tools = [{"type": "function", "function": {
+                            "name": _fn, "description": "Probe.", "parameters": {"type": "object", "properties": {}}}}],
+                        tokenize = False,
+                    )
+                except Exception:
+                    _full = ""
+                def _opens_other(m):
+                    for i in starts(_full, m):
+                        nxt = [(p, x) for x in (U, _R, _TN, A, _fn) for p in [_full.find(x, i + len(m))] if p != -1]
+                        if nxt and min(nxt)[1] in (U, _R, _TN): return True
+                    return False
+                def _distinct(m):
+                    m = m.lstrip()
+                    lead = next((t for t in specials if m.startswith(t)), None)
+                    return not _instr.startswith(m) and not _opens_other(m) and \
+                        (lead is None or not _instr.startswith(lead) or instruction_part.startswith(lead))
+                if asst_header and _before.startswith(asst_header) and _distinct(asst_header):
+                    response_part = asst_header
+                else:
+                    _k = max((k for k in range(1, len(response_part))
+                              if response_part[:k] in _before and
+                              any(response_part[:k].endswith(s) for s in specials) and
+                              _distinct(response_part[:k])), default = 0)
+                    if _k: response_part = response_part[:_k]
+        except Exception:
+            pass
+
     # Only strip whitespace from header markers: do NOT strip bos here, since for some
     # tokenizers bos doubles as the turn opener (e.g. SmolLM2 bos == <|im_start|>) and
     # stripping it would leave an unanchored marker that matches inside user content.
@@ -1138,10 +1196,13 @@ def train_on_responses_only(
     if message_start: boundary_first.add(message_start[0])
     if sample_start:  boundary_first.add(sample_start[0])
     token_ids = {getattr(t, "content", None): i for i, t in added_tokens.items()}
-    # Tool-result role tokens (GLM-4.x <|observation|>, Phi-4-mini <|tool|>) end the assistant span like <|user|>.
-    # DeepSeek-V3's official template renders the results straight after an unclosed tool call.
-    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<｜tool▁outputs▁begin｜>",
-        "<｜tool▁output▁begin｜>") if t in token_ids} - boundary_first
+    # Role tokens that open another message end the assistant span: GLM-4.x <|observation|>, Phi-4-mini <|tool|>,
+    # Inkling <|message_tool|>; DeepSeek-V3 renders results straight after an unclosed tool call. Inkling's user
+    # opener <|message_user|> too: Inkling has no eos, and a user image part misses the "<|content_text|>" marker.
+    role_stop_ids = {token_ids[t] for t in ("<|observation|>", "<|tool|>", "<|message_tool|>", "<｜tool▁outputs▁begin｜>",
+        "<｜tool▁output▁begin｜>") if t in token_ids}
+    if token_ids.get("<|message_user|>") == Q_first: role_stop_ids.add(Q_first)
+    role_stop_ids -= boundary_first
     boundary_first |= role_stop_ids
     inner_stop_ids = tuple(boundary_first | {Q_first})
 
@@ -1167,6 +1228,36 @@ def train_on_responses_only(
     # Harmony (gpt-oss): the auto-detected marker is the final channel, but a tool call
     # "<|start|>assistant to=functions.x ... <|call|>" is the model's output too.
     harmony_call = None
+    # Per-part templates (Inkling, Muse Glimmer) write one turn as several messages, each opened by the response
+    # marker: the model emits every opener after the first, so consecutive parts form one trained span. Parts are
+    # joined only when the rendered template ends a turn with special tokens no inner part ends with (Inkling
+    # <|content_model_end_sampling|>, Muse Glimmer <|eot|>); a part after one of them starts a new turn.
+    part_spans, turn_end_ids = False, {eos_token_id}
+    if _auto_parts:
+        try:
+            _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+            _probe = "⁠PARTPROBE⁠"
+            _text = _render_tok.apply_chat_template(
+                [{"role": "user", "content": _probe},
+                 {"role": "assistant", "reasoning_content": "rZ9", "content": "aZ9"}], tokenize = False)
+            _text = _text[_text.find(_probe):]
+            if _text.count(response_part) >= 2 and "rZ9" in _text and "aZ9" in _text:
+                _part_end = _text[_text.find("rZ9") + 3:]
+                _part_end = _part_end[:_part_end.find(response_part)]
+                _turn_end = _text[_text.rfind("aZ9") + 3:]
+                _ids = [set(tokenizer(t, add_special_tokens = False).input_ids) if t else set() for t in (_turn_end, _part_end)]
+                _terminators = {i for i in _ids[0] if i in special_ids} - _ids[1]
+                if _terminators:
+                    part_spans = True
+                    turn_end_ids |= _terminators
+        except Exception:
+            part_spans, turn_end_ids = False, {eos_token_id}
+
+    def _last_solid(row, end):
+        # Index of the last non-whitespace token before end: a template may put "\n" after a turn terminator.
+        k = end - 1
+        while k > 0 and _forged_is_blank(row[k]): k -= 1
+        return k
     if _auto_parts and "<|call|>" in token_ids and "<|start|>" in token_ids:
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
@@ -1520,6 +1611,18 @@ def train_on_responses_only(
                     if s >= 0 and k < c and list(input_ids[s : k]) == assistant_ids:
                         spans.append((k, c + 1))
                 spans.sort()
+
+            if part_spans and len(spans) > 1:
+                joined = [spans[0]]
+                for start, end in spans[1:]:
+                    prev_start, prev_end = joined[-1]
+                    if prev_end < start <= prev_end + len_A_must + len(A_right_forward) and \
+                        list(input_ids[prev_end : prev_end + len_A_must]) == A_must and \
+                        input_ids[_last_solid(input_ids, prev_end)] not in turn_end_ids:
+                        joined[-1] = (prev_start, end)
+                    else:
+                        joined.append((start, end))
+                spans = joined
 
             # Apply labels (last assistant turn only when last_response_only).
             # spans[-1:] is [] when no assistant turn was found, so such samples
