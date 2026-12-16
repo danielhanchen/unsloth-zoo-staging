@@ -226,11 +226,11 @@ class _CycleCosts:
             expected = self.seconds(width)
             seconds = min(max(seconds, 0.5 * expected), 2.0 * expected)
         self._samples.append((width, seconds))
-        totals = {}
+        by_width = {}
         for key, value in self._samples:
-            total, count = totals.get(key, (0.0, 0))
-            totals[key] = (total + value, count + 1)
-        self.points = {key: (total / count, count) for key, (total, count) in totals.items()}
+            by_width.setdefault(key, []).append(value)
+        # Medians: one stalled cycle among a width's few samples does not reprice it.
+        self.points = {key: (median(values), len(values)) for key, values in by_width.items()}
 
     @property
     def ready(self):
@@ -381,6 +381,7 @@ class DraftController:
         hysteresis: float = 1.03,
         plain_margin: float = 1.05,
         optimism: float = 2.0,
+        doubt_half_life: int = 64,
         probe_margin: float = 1.15,
         probe_every: int = 64,
         probe_rounds: int = 3,
@@ -407,6 +408,8 @@ class DraftController:
         self.hysteresis = hysteresis
         self.plain_margin = plain_margin
         self.optimism = optimism
+        self.doubt_half_life = doubt_half_life
+        self._unspeculated = 0
         self.probe_margin = probe_margin
         self.probe_every = probe_every
         self.probe_rounds = probe_rounds
@@ -465,6 +468,10 @@ class DraftController:
         self._since_full = 0
         self.cycle_cost = {}
         self._plan_epoch = 0
+        # Per bucket, a round's wall time to the next plan over its price: the bookkeeping and planning no part times.
+        self.round_overhead: dict[int, _Ema] = {}
+        self._overhead_ratios: dict[int, deque] = {}
+        self._priced_round: tuple[int, float] | None = None
 
     _PRIOR_ACCEPTANCE = 0.7
     # Plain-step priors: round sync, verified row, drafter forward per draft, cheaper catch-up.
@@ -476,6 +483,7 @@ class DraftController:
     _COPY_PROBE = 4
     _STALL_RATIO = 2.0
     _EXHAUSTIVE_ROWS = 6
+    _OVERHEAD_HALF_LIFE = 64
     _DEEPENED_TRIAL = 8
 
     def new_reply(self) -> ReplyStats:
@@ -488,6 +496,10 @@ class DraftController:
 
     def _reply_stats(self) -> ReplyStats:
         return ReplyStats(self.draft_acceptance, self.copy_acceptance, self._base_backoff, self.seed_weight)
+
+    def plain_seconds(self) -> float | None:
+        cost = self.plain_cost.get(_bucket(1))
+        return cost.value if cost is not None and cost.count >= 2 else None
 
     def _plain_step(self, bucket: int) -> float:
         measured = {b: ema.value for b, ema in self.plain_cost.items() if ema.value is not None}
@@ -558,6 +570,14 @@ class DraftController:
             return 0.0
         return self._draft_seconds(self.draft_depth(row.length)) + state.catch_up * self._catch_up_seconds()
 
+    def _prefetch_seconds(self, rows: Sequence[RowState], width: int) -> float:
+        if not (self.trims and self._cycle_ready(rows)):
+            return 0.0
+        bucket, width = _bucket(len(rows)), min(width, self.max_depth + 1)  # cycles are timed only at drafted widths
+        drafting = len(rows) * self._draft_seconds(self.draft_depth(self.max_depth))
+        verified = self._verify_seconds(bucket, width) + self._drafting_paid(bucket, drafting)
+        return max(self.cycle_cost[bucket].seconds(width) - verified, 0.0) / len(rows)
+
     def _replay_pairs(self, rows: Sequence[RowState]) -> int:
         return sum(state.catch_up for state in rows) if any(state.catch_up and not state.folded_replay for state in rows) else 0
 
@@ -583,14 +603,20 @@ class DraftController:
         if not replay:
             drafting += sum(state.catch_up for state in draft_rows) * self._catch_up_seconds()
         verify = self._copy_seconds if all(row.source == "copy" for row in plan.rows) else self._verify_seconds
-        return verify(bucket, width or plan.width) + self._replay_seconds(replay, rows, expected) + self._drafting_paid(bucket, drafting)
+        prefetch = len(draft_rows) * self._prefetch_seconds(rows, width or plan.width)
+        return (verify(bucket, width or plan.width) + self._replay_seconds(replay, rows, expected)
+                + self._drafting_paid(bucket, drafting) + prefetch)
 
     def score(self, plan: RoundPlan, rows: Sequence[RowState], width: int | None = None, optimism: float = 0.0,
               planning: bool = True) -> float:
         if plan.kind == "plain":
             return len(rows) / self._plain_step(_bucket(len(rows)))
         expected = sum(state.stats.expected(row, optimism) for row, state in zip(plan.rows, rows))
-        return expected / self.round_seconds(plan, rows, width, expected if planning else None)
+        return expected / (self.round_seconds(plan, rows, width, expected if planning else None) * self._overhead(len(rows)))
+
+    def _overhead(self, rows: int) -> float:
+        overhead = self.round_overhead.get(_bucket(rows))
+        return overhead.value if overhead is not None and overhead.count >= 2 else 1.0
 
     @staticmethod
     def _cap(state: RowState, length: int) -> int:
@@ -600,6 +626,7 @@ class DraftController:
         # Drafting rows add tokens and their own forward to one shared verify. Scored at the
         # nominal width, so the first row to draft does not carry the whole widening alone.
         base, options = [], []
+        prefetch = self._prefetch_seconds(rows, width)
         for i, state in enumerate(rows):
             copy = self._cap(state, min(state.copy_available, self.max_copy, width - 1))
             base.append(RowPlan("copy", copy) if copy else RowPlan())
@@ -609,7 +636,7 @@ class DraftController:
                 gain = state.stats.expected(draft) - state.stats.expected(base[i])
                 cost = self._row_seconds(draft, state)
                 replay = state.catch_up * self._catch_up_seconds()
-                options.append((gain, cost, i, draft, cost - replay))
+                options.append((gain, cost + prefetch, i, draft, cost - replay))
         bucket = _bucket(len(rows))
         tokens = sum(state.stats.expected(row) for row, state in zip(base, rows))
         verify = self._verify_seconds(bucket, width)
@@ -637,7 +664,7 @@ class DraftController:
             replay = self._replay_seconds(pairs, rows, tokens + gain) if pairs else 0.0
             if has_replay and not replay:
                 drafting += sum(rows[option[2]].catch_up for option in chosen) * self._catch_up_seconds()
-            rate = (tokens + gain) / (verify + replay + self._drafting_paid(bucket, drafting))
+            rate = (tokens + gain) / (verify + replay + self._drafting_paid(bucket, drafting) + len(chosen) * prefetch)
             if rate > best_score:
                 plan = list(base)
                 for _, _, i, draft, _ in chosen:
@@ -657,7 +684,7 @@ class DraftController:
                         "_probe", "_probe_left", "_window", "_current")
 
     def _cycle_ready(self, rows: Sequence[RowState]) -> bool:
-        cycle = self.cycle_cost.get(len(rows))
+        cycle = self.cycle_cost.get(_bucket(len(rows)))
         return cycle is not None and cycle.ready
 
     def prepare_plan(self, rows: Sequence[RowState]) -> _PreparedPlan:
@@ -697,7 +724,7 @@ class DraftController:
         if self.fixed_depth:
             exact = tuple(self._exact_row(state) for state in rows)
             return RoundPlan("round", rows = exact) if any(row.length for row in exact) else RoundPlan("plain", 1)
-        cycle = self.cycle_cost.get(len(rows))
+        cycle = self.cycle_cost.get(_bucket(len(rows)))
         trimmed_ready = self.trims and cycle is not None and cycle.ready
         if self.trims and not trimmed_ready and all(state.can_draft for state in rows) and room > 1:
             return RoundPlan("round", rows = tuple(RowPlan("draft", self._cap(state, self.max_depth)) for state in rows),
@@ -743,7 +770,7 @@ class DraftController:
     def trim(self, plan: RoundPlan, rows: Sequence[RowState], confidences: Sequence[Sequence[float] | None]) -> RoundPlan:
         """The width to verify of a ``trim`` round, from each row's drafted-position probabilities (None for a row
         without them: its reply's acceptance stands in)."""
-        cycle = self.cycle_cost.get(len(rows))
+        cycle = self.cycle_cost.get(_bucket(len(rows)))
         deepest = max(row.length for row in plan.rows)
 
         def expected(row, state, confidence, depth):
@@ -816,11 +843,14 @@ class DraftController:
                 self._reference = max(self.score(plan, rows) for plan in candidates)
                 return self._shorten(probe), True
             self._probe_left = 0
-        # Plain decoding samples no acceptance, so it must beat drafting at the rates the load's samples still allow.
+        # Plain samples no acceptance: it must beat the best round at the rates its positions' samples allow, a doubt plain steps fade.
         rounds = [plan for plan in candidates if plan.kind == "round"]
-        doubt = 1.0 if not rounds else (
-            max(self.score(plan, rows) for plan in rounds) / max(self.score(plan, rows, optimism = self.optimism) for plan in rounds)
-        )
+        optimism = self.optimism * 0.5 ** (self._unspeculated / self.doubt_half_life)
+        doubt = 1.0
+        if rounds and optimism:
+            point = max(rounds, key = lambda plan: self.score(plan, rows))
+            doubt = self.score(point, rows) / max(self.score(plan, rows, optimism = optimism)
+                                                  for plan in rounds if plan.width <= point.width)
         worth = lambda plan: self._worth(plan, rows) * (doubt if plan.kind == "plain" else 1.0)
         best = max(candidates, key = worth)
         current = next((p for p in candidates if self._identity(p, bucket) == self._current), None)
@@ -839,7 +869,7 @@ class DraftController:
                 plan for plan in candidates
                 if plan is not best
                 and not (trimmed_ready and self._all_draft(plan))
-                and (self.score(plan, rows) * self.probe_margin >= top or stale(plan))
+                and (plan.kind != "plain" and self.score(plan, rows) * self.probe_margin >= top or stale(plan))
             ]
             probe = min(rivals, key = lambda plan: self._measured_at.get(self._identity(plan, bucket), -1), default = None)
             if probe is not None and self._affordable(self._shorten(probe), best, rows, self.probe_rounds):
@@ -862,7 +892,6 @@ class DraftController:
         return best, False
 
     def _worth(self, plan: RoundPlan, rows: Sequence[RowState]) -> float:
-        # A round's planning, bookkeeping and broken pipelining are not in its measured seconds, so it must clearly win.
         return self.score(plan, rows) * (self.plain_margin if plan.kind == "plain" else 1.0)
 
     def _shorten(self, plan: RoundPlan) -> RoundPlan:
@@ -878,7 +907,8 @@ class DraftController:
         return bool(self._available(state, source)) and state.stats.tokens >= state.stats.probe_at[source]
 
     def _regret(self, probe: RoundPlan, best: RoundPlan, rows: Sequence[RowState]) -> float:
-        seconds = self.round_seconds(probe, rows) if probe.kind == "round" else probe.length * self._plain_step(_bucket(len(rows)))
+        seconds = (self.round_seconds(probe, rows) * self._overhead(len(rows)) if probe.kind == "round"
+                   else probe.length * self._plain_step(_bucket(len(rows))))
         return seconds * max(0.0, 1.0 - self.score(probe, rows, planning = False) / self.score(best, rows))
 
     def _affordable(self, probe: RoundPlan, best: RoundPlan, rows: Sequence[RowState], rounds: int = 1) -> bool:
@@ -926,6 +956,16 @@ class DraftController:
                 return True
         return False
 
+    def observe_interval(self, seconds: float) -> None:
+        if self._priced_round is None:
+            return
+        (bucket, priced), self._priced_round = self._priced_round, None
+        if math.isfinite(seconds) and seconds > 0 and priced > 0:
+            ratios = self._overhead_ratios.setdefault(bucket, deque(maxlen = 3))
+            ratios.append(min(max(seconds / priced, 1.0), 2.0))
+            if len(ratios) > 1:
+                self.round_overhead.setdefault(bucket, _Ema()).update(median(ratios) if len(ratios) == 3 else min(ratios), self.cost_alpha)
+
     def record_plain(self, rows: Sequence[RowState], steps: int, seconds: float, step_seconds: float | None = None) -> None:
         if steps <= 0:
             return
@@ -937,6 +977,12 @@ class DraftController:
             state.stats.tokens += steps
         self.tokens += steps * len(rows)
         self.steps += steps
+        self._unspeculated += steps
+        self._priced_round = None
+        overhead = self.round_overhead.get(bucket)
+        if overhead is not None:
+            overhead.value = 1.0 + (overhead.value - 1.0) * 0.5 ** (steps / self._OVERHEAD_HALF_LIFE)
+        self._overhead_ratios.pop(bucket, None)
         self._account(steps * len(rows), seconds)
         self._reference = None
         self._measured_at[(bucket, "plain")] = self.steps
@@ -973,6 +1019,8 @@ class DraftController:
                       cold: bool = False) -> None:
         """Account the seconds a finished full-draft ``trim`` round took until the next block it drafted was ready. A ``cold``
         round drafted its own block too, as a reply's first does, or read the one that flushed a drafter backlog, as a long prompt's first does: that is no width's cost."""
+        if cold:
+            self._priced_round = None
         if not (self.trims and plan.trim and not first_use and all(row.source == "draft" for row in plan.rows)):
             return
         if plan.controller_depth:
@@ -989,7 +1037,7 @@ class DraftController:
             self.deepened_cost.update_time(cycle_seconds, self.cost_alpha)
             self.deepened_reference.update(self._deepened_baseline[1], self.cost_alpha)
         elif not cold and all(state.remaining is None or state.remaining > self.max_depth + 1 for state in rows):
-            self.cycle_cost.setdefault(len(rows), _CycleCosts()).observe(plan.width, cycle_seconds)
+            self.cycle_cost.setdefault(_bucket(len(rows)), _CycleCosts()).observe(plan.width, cycle_seconds)
 
     def record_round(
         self,
@@ -1010,8 +1058,9 @@ class DraftController:
         self._plan_epoch += 1
         bucket = _bucket(len(rows))
         alpha = self.acceptance_alpha
-        stall_free = None if self._reference is None else min(seconds, self._STALL_RATIO * self.round_seconds(plan, rows))
-        self._account(sum(min(max(0, int(count)), row.length) + 1 for row, count in zip(plan.rows, accepted)), seconds, stall_free)
+        wall = seconds * self._overhead(len(rows))
+        stall_free = None if self._reference is None else min(wall, self._STALL_RATIO * self.round_seconds(plan, rows) * self._overhead(len(rows)))
+        self._account(sum(min(max(0, int(count)), row.length) + 1 for row, count in zip(plan.rows, accepted)), wall, stall_free)
         for i, (row, state, count) in enumerate(zip(plan.rows, rows, accepted)):
             count = max(0, min(int(count), row.length))
             # An engine-deepened round trains only the positions the controller can plan.
@@ -1036,6 +1085,8 @@ class DraftController:
             self.tokens += count + 1
             if row.source in stats.probe_at:
                 stats.probe_at[row.source] = stats.tokens + stats.backoff[row.source]
+        if self._reference is None:
+            self._unspeculated = 0
         self._probing_sources, self._reference = {}, None
         self.steps += (sum(min(int(a), row.length) for a, row in zip(accepted, plan.rows)) + len(rows)) / len(rows)
         if plan.controller_depth and not first_use:
@@ -1049,6 +1100,7 @@ class DraftController:
         for row, count, confidence in zip(plan.rows, accepted, confidences or ()):
             if row.source == "draft" and confidence is not None:
                 self.calibration.observe(confidence, row.length, max(0, min(int(count), row.length)))
+        self._priced_round = None
         if first_use or plan.controller_depth:
             return
 
@@ -1095,6 +1147,9 @@ class DraftController:
         if depths and self._warmup and self._warmup[0] >= max(depths):
             self._warmup.pop(0)
         self._measured_at[self._identity(plan, bucket)] = self.steps
+        # Only a round priced from measured parts samples the overhead: a trimmed one by its completed cycles, else a fused one.
+        if verify.count >= 2 and (self._cycle_ready(rows) if plan.trim else not plan.split):
+            self._priced_round = (bucket, self.round_seconds(plan, rows))
 
 
 class TreeBudget:
@@ -1113,7 +1168,7 @@ class TreeBudget:
         self.tree_work, self.chain_work, self.trained_rows = tree_work, chain_work, trained_rows
         self.reset_samples()
 
-    def yields_to_controller(self, state: RowState, trained: int) -> bool:
+    def yields_to_controller(self, state: RowState, trained: int, plain_seconds: float | None = None) -> bool:
         return state.stats.expected(RowPlan("draft", trained)) < self.MIN_ROUND_TOKENS
 
     def reset_samples(self) -> None:
@@ -1252,6 +1307,7 @@ class SizedTreeBudget:
     PRICE_SAMPLES, PRICE_CHANGE = 32, 0.05
     RATE_ALPHA, RATE_ROUNDS = 1 / 64, 16   # until this many rounds set the rate, a round sizes by its own best ratio
     PROBE_EVERY, PROBE_SETTLED_EVERY, PROBE_SAMPLES = 8, 64, 4
+    RECENT_ALPHA, YIELD_PROBES = 1 / 4, (3, 48)   # yields before trees are sampled again: first, and at most after doubling
     # A round costs about two plain steps.
     MIN_ROUND_TOKENS = 2.0
     pinned = 0
@@ -1259,6 +1315,8 @@ class SizedTreeBudget:
     def __init__(self, tree_work: dict[int, float], *, frontier: bool = False, settle_each_reply: bool = False):
         self.prior_work = dict(tree_work)
         self._emitted, self._spent = _Ema(), _Ema()
+        self._recent, self._yielded, self._probe_after = (_Ema(), _Ema()), 0, self.YIELD_PROBES[0]
+        self.yields = 0
         self._rounds, self._reply = 0, None
         self._reply_widths = set() if settle_each_reply else None
         self._best, self._unpriced = None, None
@@ -1268,7 +1326,6 @@ class SizedTreeBudget:
         self._retest_at, self._retesting = {}, 0
         if frontier:
             self._prices = dict(sorted(tree_work.items()))
-            self._next_price_round = 0
             self._probe_due, self._probe_attempted = 0, False
         else:
             self._prices = None
@@ -1278,9 +1335,31 @@ class SizedTreeBudget:
         """The rows to draft, every width being a prefix of the widest."""
         return max(self.prior_work)
 
-    def yields_to_controller(self, state: RowState, trained: int) -> bool:
-        """Drafts not paying a round yield; exploring costs ~2% where trees serve text well."""
-        return state.stats.expected(RowPlan("draft", trained)) < self.MIN_ROUND_TOKENS
+    def yields_to_controller(self, state: RowState, trained: int, plain_seconds: float | None = None) -> bool:
+        """Drafts not paying a round yield when the trained chain emits under two tokens, unless trees out-emit timed plain steps."""
+        if state.stats.expected(RowPlan("draft", trained)) >= self.MIN_ROUND_TOKENS:
+            return False
+        rate, (emitted, spent) = self._rate(), self._recent
+        if plain_seconds is not None and (rate is not None and rate * plain_seconds >= 1.0
+                                          or emitted.count and emitted.value / spent.value * plain_seconds >= 1.0):
+            self._probe_after, self._yielded = self.YIELD_PROBES[0], 0
+            return False
+        # After a few yields, trees run until one is sampled; a sample not beating plain doubles the yields before the next.
+        if self._yielded >= self._probe_after:
+            return False
+        self._yielded += 1
+        self.yields += 1
+        return True
+
+    def plain_window(self, length: int) -> int:
+        """Cuts a plain window planned on a yield where the next tree sample is due; its steps count as yields."""
+        return max(1, min(length, self._probe_after - self._yielded + 1))
+
+    def plain_step(self) -> None:
+        self._yielded = min(self._yielded + 1, self._probe_after)
+
+    def _rate(self) -> float | None:
+        return self._emitted.value / self._spent.value if self._emitted.count >= self.RATE_ROUNDS else None
 
     def _cost(self, rows: int) -> float:
         if self._prices is not None:
@@ -1306,31 +1385,16 @@ class SizedTreeBudget:
             if durations
         }
         scale = median(value / self.prior_work[rows] for rows, value in observed.items())
+        # A timed width is priced by its own durations; a prior only places one serving has not timed yet.
         for rows, work in self.prior_work.items():
-            samples = len(self._durations[rows])
-            age = (self._rounds - self._last_sample_round[rows]) / self.PROBE_EVERY
-            weight = samples / (max(samples, self.PROBE_SAMPLES) + age)
-            prior = work * scale
-            self._prices[rows] = prior + weight * (observed.get(rows, prior) - prior)
-
-    def _cost_frontier(self, offered: int) -> list[int]:
-        frontier, cheapest_live, cheapest_prior = [], math.inf, math.inf
-        for rows in reversed(self._prices):
-            if rows > offered:
-                continue
-            cost, prior = self._prices[rows], self.prior_work[rows]
-            if cost < cheapest_live or prior < cheapest_prior:
-                frontier.append(rows)
-            cheapest_live, cheapest_prior = min(cost, cheapest_live), min(prior, cheapest_prior)
-        frontier.reverse()
-        return frontier
+            self._prices[rows] = observed.get(rows, work * scale)
 
     def size(self, nodes: Sequence[tuple[float, int]]) -> int:
         """The rows to verify, from each node after the anchor, best first: its path probability and depth."""
         self._retesting = 0
         if self.pinned:
             return min(self.pinned, len(nodes) + 1)
-        rate = self._emitted.value / self._spent.value if self._emitted.count >= self.RATE_ROUNDS else None
+        rate = self._rate()
         tokens, best, most = 1.0, min(self.prior_work), -math.inf
         for rows, (probability, _) in enumerate(nodes, 2):
             tokens += probability
@@ -1363,7 +1427,7 @@ class SizedTreeBudget:
             if not self._probe_due:
                 return best
             probe_round = self._probe_due
-            frontier = self._cost_frontier(offered)
+            frontier =[rows for rows in self._prices if rows <= offered]
         elif not due:
             return best
         stale = min(
@@ -1387,6 +1451,10 @@ class SizedTreeBudget:
 
     def observe(self, rows: int, ranks: Sequence[int], seconds: float, first_use: bool = False) -> None:
         retesting, self._retesting = self._retesting, 0
+        if self._spent.count:
+            self._recent[0].update(1 + len(ranks), self.RECENT_ALPHA)
+            self._recent[1].update(self._cost(rows), self.RECENT_ALPHA)
+        sampled, self._yielded = self._yielded >= self._probe_after, 0
         hot = not first_use
         if self._reply_widths is not None:
             hot = hot and rows in self._reply_widths
@@ -1395,20 +1463,20 @@ class SizedTreeBudget:
             if rows != self._best:
                 self._unpriced = rows, retesting
             return
+        if sampled:
+            self._probe_after = min(2 * self._probe_after, self.YIELD_PROBES[1])
         win = self._durations[rows]
         prev = self._observed_duration(win) if win else None
         prev_round = self._last_sample_round[rows]
         win.append(seconds)
         self._last_sample_round[rows] = self._rounds
         obs = self._observed_duration(win)
-        recovered = False
         if prev is not None and len(win) > self.PROBE_SAMPLES:
             if retesting == rows and obs < prev * (1 - self.PRICE_CHANGE):
                 fresh = [x for x in list(win)[-self.PROBE_SAMPLES:] if x <= obs]
                 win.clear()
                 win.extend(fresh)
                 obs = self._observed_duration(win)
-                recovered = True
             elif obs > prev * (1 + self.PRICE_CHANGE):
                 self._retest_at.setdefault(rows, self._rounds + 3 * self.PROBE_EVERY)
             elif (self._rounds - prev_round >= self.PROBE_EVERY
@@ -1419,9 +1487,7 @@ class SizedTreeBudget:
             self.live[rows].value = obs
         else:
             self._probe_due = 0
-            if self._rounds >= self._next_price_round or recovered:
-                self._update_prices()
-                self._next_price_round = self._rounds + self.PROBE_EVERY
+            self._update_prices()
         self.samples[rows] += 1
         self._emitted.update(1 + len(ranks), self.RATE_ALPHA)
         self._spent.update(self._cost(rows), self.RATE_ALPHA)
@@ -1714,6 +1780,8 @@ def _committed_eval_state(cache, deferred = None):
 
 
 def _initial_tree_rows(model, controller, drafter, row):
+    from .inference import tree_verify_fits
+
     if (not isinstance(drafter, ContextDrafter) or (budget := getattr(drafter, "tree_budget", None)) is None
             or not row.drafts or row.sampling.temperature != 0
             or not _history_only(row.processors)
@@ -1726,11 +1794,12 @@ def _initial_tree_rows(model, controller, drafter, row):
         return 0
     rows = getattr(budget, "peek", budget.choose)()
     remaining = None if row.max_tokens is None else row.max_tokens - row.emitted
-    if not rows or remaining is not None and (remaining <= 1 or rows > remaining):
+    if (not rows or remaining is not None and (remaining <= 1 or rows > remaining)
+            or not tree_verify_fits(getattr(model, "language_model", model), row.cache, rows)):
         return 0
     if (yields := getattr(budget, "yields_to_controller", None)) is not None:
         state = RowState(controller._reply_stats(), can_draft=False)
-        if yields(state, drafter.trained_depth):
+        if yields(state, drafter.trained_depth, controller.plain_seconds()):
             return 0
     return rows
 
@@ -1777,6 +1846,7 @@ class SpeculativeEngine:
 
     _taps: list[int] | None = None
     _round_budget: ExitStack | None = None
+    _round_started: float | None = None
 
     def __init__(self, model, controller: DraftController, drafter = None, logprobs: bool = False):
         from mlx_vlm.speculative.common import generation_stream, verify_forward
@@ -1873,7 +1943,7 @@ class SpeculativeEngine:
             self.draft_cache = _join(self.draft_cache, draft_cache, len(self._rows))
         self._cache = _join(self._cache, row.cache, len(self._rows))
         self._rows.append(state)
-        self._prepared_plan = None
+        self._prepared_plan = self._round_started = None
 
     def remove(self, uid) -> None:
         keep = [i for i, row in enumerate(self._rows) if row.uid != uid]
@@ -1889,18 +1959,25 @@ class SpeculativeEngine:
         self._cache = _split(self._cache, keep)
         if self.drafter is not None:
             self.draft_cache = _split(self.draft_cache, keep)
-        self._prepared_plan = None
+        self._prepared_plan = self._round_started = None
 
     def step(self, waiting: Callable[[], bool] | None = None) -> Iterator[StepOutput]:
         """One round or plain window, each row's tokens as they are decoded. Finished rows leave once it is consumed."""
+        started = time.perf_counter()
+        if self._round_started is not None:
+            self.controller.observe_interval(started - self._round_started)
+            self._round_started = None
         if not self._rows:
             return
         allowed = self._rounds_allowed()
         direct = allowed and type(self.controller).plan is DraftController.plan and "plan" not in self.controller.__dict__
         states = self._states(skip_copy = direct)
         prepared, self._prepared_plan = self._prepared_plan, None
+        tree_budget = getattr(self.drafter, "tree_budget", None)
+        yields = getattr(tree_budget, "yields", None)
         if allowed:
             plan = self._direct_tree_plan(states) if direct else None
+            yielded = yields is not None and tree_budget.yields != yields
             if plan is None:
                 if direct:
                     for row, state in zip(self._rows, states):
@@ -1911,7 +1988,10 @@ class SpeculativeEngine:
                 plan = self._extend(plan, states)
                 if not direct:
                     plan = self._tree_plan(plan, states)
+                elif plan.kind == "plain" and yielded:
+                    plan = replace(plan, length = tree_budget.plain_window(plan.length))
         else:
+            yielded = False
             room = min((row.remaining for row in self._rows if row.remaining is not None), default = None)
             plan = RoundPlan("plain", self.controller.max_window if room is None else min(room, self.controller.max_window))
         if plan.kind != "round":
@@ -1924,15 +2004,22 @@ class SpeculativeEngine:
                     emitted = self._round(plan, states) if plan.kind == "round" else None
                 finally:
                     self._round_budget = None
+            plain = 0
             for taken in [emitted] if emitted is not None else self._plain(max(1, plan.length), states, waiting):
+                plain += emitted is None
+                if yielded and plain > 1:   # credited as decoded: a consumer may stop at EOS without resuming the window
+                    tree_budget.plain_step()
                 for row, tokens in zip(self._rows, taken):
                     if tokens or emitted is not None:
                         yield StepOutput(row.uid, tokens, row.finished, row.draft_n, row.draft_n_accepted, row.scores and row.scores[len(row.scores) - len(tokens) :])
         except BaseException:
             self._materialize_deferred()
             raise
-        for row in [row for row in self._rows if row.finished]:
+        finished = [row for row in self._rows if row.finished]
+        for row in finished:
             self.remove(row.uid)
+        if emitted is not None and not finished:
+            self._round_started = started
 
     def _rounds_allowed(self) -> bool:
         return self.round_refusal is None and (len(self._rows) == 1 or self._batch_rounds)
@@ -2013,11 +2100,13 @@ class SpeculativeEngine:
         budget = getattr(self.drafter, "tree_budget", None)
         yields = getattr(budget, "yields_to_controller", None)
         # Tree rounds account the drafter's trained depth, so a controller capped below it keeps its chain.
+        # Ask the yield last: a sized budget counts it toward a tree sample a row that cannot run a tree would spend.
         if (budget is None or self.controller.fixed_depth or self.controller.max_depth < getattr(self.drafter, "trained_depth", 0)
-                or (yields is not None and yields(states[0], self.drafter.trained_depth))
                 or not self.lm.__dict__.get("_unsloth_tree_verify") or plan.kind != "round" or len(plan.rows) != 1
                 or plan.rows[0].source != "draft" or (plan.split and not plan.trim) or self.controller._reference is not None
-                or self._rows[0].sample.temperature != 0 or not self._rows[0].history_only or _packed_kv(self._cache)):
+                or self._rows[0].sample.temperature != 0 or not self._rows[0].history_only or _packed_kv(self._cache)
+                or (states[0].remaining is not None and states[0].remaining <= 1)
+                or (yields is not None and yields(states[0], self.drafter.trained_depth, self.controller.plain_seconds()))):
             for row in self._rows:
                 if row.draft is not None:
                     row.draft.tree_rows = 0
@@ -3838,7 +3927,8 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
                 drafter.tree_widths = tuple(range(_MIN_SIZED_TREE, drafter.trained_depth + 2))
         elif (drafter.fast_verify and isinstance(drafter._draft, _SparseDrafter) and fast_verify_covers(target)
                 and type(language).__call__ is _language_call("qwen4_exp")):
-            drafter.tree_widths = (drafter.trained_depth + 1,)
+            drafter.sized_trees = True
+            drafter.tree_widths = tuple(range(_MIN_SIZED_TREE, drafter.trained_depth + 2))
         if (isinstance(drafter._draft, _MarkovTreeDrafter) and fast_verify_covers(target)
                 and not any(hasattr(module, "switch_mlp") for _, module in target.named_modules())):
             # The block's width verifies at the chain's cost; wider trees cross the next row tile and cost more than they gain.
@@ -3883,7 +3973,7 @@ def _verify_work(rows: int, tile: int, sparse: bool, tensor_units: bool, exact_r
     if sparse:
         if rows < _MIN_SIZED_TREE:
             return 1.0 + 0.06 * (rows - _MIN_SIZED_TREE)
-        extra = (0.08 * (rows - _MIN_SIZED_TREE) if tensor_units else 0.25) if rows <= exact_rows else 0
+        extra = 0.08 * (rows - _MIN_SIZED_TREE) if tensor_units and rows <= exact_rows else 0
         return 1.0 + 0.06 * (rows - _MIN_SIZED_TREE) + extra
     return 1.0 + 0.008 * (rows - 1) + (0.10 * ((rows - 1) // tile) if tile else 0)
 
@@ -4008,8 +4098,7 @@ def warm_speculative_rounds(model) -> None:
         return
     drafter.tree_budget = drafter.copy_work = drafter.deepened_work = None
     engine = SpeculativeEngine(model, DraftController(max_depth = drafter.max_depth), drafter)
-    # The invariant forward verifies every drafted row, so it serves no tree its lattice sizes.
-    if not (engine._exact or drafter.tree_widths and not drafter.sized_trees):
+    if not (engine._exact or drafter.tree_widths):
         return
     from mlx_vlm.models.cache import make_prompt_cache
 
