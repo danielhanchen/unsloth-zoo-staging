@@ -451,10 +451,11 @@ inline uint qsa_order_key(float score) {
 """
 
 # One threadgroup per query row: a radix select over order keys finds the top-k threshold; ties keep the highest-index
-# blocks (last k of MLX's stable argsort); -1s, then picks ascending.
+# blocks (last k of MLX's stable argsort); -1s, then picks ascending. Ranking keeps each thread's hits as a bit mask
+# per chunk of TG blocks, so the simdgroup counts of up to 32 chunks meet at one barrier.
 _SELECT_SOURCE = """
-    constexpr uint TG = 1024;
     constexpr uint NSG = TG / 32;
+    constexpr uint G = 32;
     const uint row = threadgroup_position_in_grid.y;
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
@@ -472,22 +473,28 @@ _SELECT_SOURCE = """
         return;
     }
 
-    threadgroup atomic_uint hist[256];
+    threadgroup atomic_uint hist[2][256];
     threadgroup uint decided[2];
-    threadgroup uint sg_counts[NSG];
+    threadgroup uint sg_ties[G][NSG];
+    threadgroup uint sg_hits[G][NSG];
     device uint* keys = scratch + size_t(row) * nb;
     const device float* row_scores = scores + (size_t(b) * H * L + (row - b * L)) * nb;
     const size_t head_stride = size_t(L) * nb;
     const float div = divisor[0];
 
+    for (uint i = tid; i < 256; i += TG) {
+        atomic_store_explicit(&hist[0][i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint prefix = 0;
     uint remaining = TOPK;
     for (uint pass = 0; pass < 4; ++pass) {
         const uint shift = 24 - 8 * pass;
-        if (tid < 256) {
-            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup atomic_uint* h = hist[pass & 1];
+        // The other histogram was last read before the previous pass's final barrier.
+        for (uint i = tid; i < 256; i += TG) {
+            atomic_store_explicit(&hist[(pass + 1) & 1][i], 0u, memory_order_relaxed);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint e = tid; e < c; e += TG) {
             uint key;
             if (pass == 0) {
@@ -497,7 +504,7 @@ _SELECT_SOURCE = """
                 key = keys[e];
             }
             if (pass == 0 || (key >> (shift + 8)) == prefix) {
-                atomic_fetch_add_explicit(&hist[(key >> shift) & 255u], 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(&h[(key >> shift) & 255u], 1u, memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -506,7 +513,7 @@ _SELECT_SOURCE = """
             uint counts[8];
             uint owned = 0;
             for (uint j = 0; j < 8; ++j) {
-                counts[j] = atomic_load_explicit(&hist[8 * lane + j], memory_order_relaxed);
+                counts[j] = atomic_load_explicit(&h[8 * lane + j], memory_order_relaxed);
                 owned += counts[j];
             }
             const uint above = simd_sum(owned) - simd_prefix_inclusive_sum(owned);
@@ -528,56 +535,93 @@ _SELECT_SOURCE = """
     }
 
     const uint threshold = prefix;
-    const uint skip = atomic_load_explicit(&hist[threshold & 255u], memory_order_relaxed) - remaining;
+    const uint skip = atomic_load_explicit(&hist[1][threshold & 255u], memory_order_relaxed) - remaining;
     uint tie_carry = 0;
     uint pick_carry = 0;
-    for (uint base = 0; base < c; base += TG) {
-        const uint e = base + tid;
-        const uint key = e < c ? keys[e] : 0u;
-        const uint tie = (e < c && key == threshold) ? 1u : 0u;
-        uint tie_before = 0, tie_chunk = 0;
+    for (uint g0 = 0; g0 < c; g0 += G * TG) {
+        const uint chunks = metal::min(G, (c - g0 + TG - 1) / TG);
+        uint hits = 0;
         if (skip) {
-            const uint ties = simd_sum(tie);
+            uint ties = 0;
+            for (uint j = 0; j < chunks; ++j) {
+                const uint e = g0 + j * TG + tid;
+                const uint tie = uint(e < c && keys[e] == threshold);
+                ties |= tie << j;
+                const uint simd_ties = simd_sum(tie);
+                if (lane == 0) {
+                    sg_ties[j][sg] = simd_ties;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint j = 0; j < chunks; ++j) {
+                const uint e = g0 + j * TG + tid;
+                const uint v = lane < NSG ? sg_ties[j][lane] : 0u;
+                const uint tie = (ties >> j) & 1u;
+                const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+                const uint rank = tie_carry + before + simd_prefix_exclusive_sum(tie);
+                hits |= uint(e < c && (keys[e] > threshold || (tie && rank >= skip))) << j;
+                tie_carry += simd_sum(v);
+            }
+        } else {
+            if (g0) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (uint j = 0; j < chunks; ++j) {
+                const uint e = g0 + j * TG + tid;
+                hits |= uint(e < c && keys[e] >= threshold) << j;
+            }
+        }
+        for (uint j = 0; j < chunks; ++j) {
+            const uint simd_hits = simd_sum((hits >> j) & 1u);
             if (lane == 0) {
-                sg_counts[sg] = ties;
+                sg_hits[j][sg] = simd_hits;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint s = 0; s < NSG; ++s) {
-                tie_before += s < sg ? sg_counts[s] : 0u;
-                tie_chunk += sg_counts[s];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            tie_before += simd_prefix_exclusive_sum(tie);
-        }
-        const uint pick = (e < c && (key > threshold || (tie && tie_carry + tie_before >= skip))) ? 1u : 0u;
-        const uint simd_picks = simd_sum(pick);
-        if (lane == 0) {
-            sg_counts[sg] = simd_picks;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint pick_before = 0, pick_chunk = 0;
-        for (uint s = 0; s < NSG; ++s) {
-            pick_before += s < sg ? sg_counts[s] : 0u;
-            pick_chunk += sg_counts[s];
+        for (uint j = 0; j < chunks; ++j) {
+            const uint v = lane < NSG ? sg_hits[j][lane] : 0u;
+            const uint hit = (hits >> j) & 1u;
+            const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
+            const uint rank = pick_carry + before + simd_prefix_exclusive_sum(hit);
+            if (hit) {
+                picks[rank] = int(g0 + j * TG + tid);
+            }
+            pick_carry += simd_sum(v);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (pick) {
-            picks[pick_carry + pick_before + simd_prefix_exclusive_sum(pick)] = int(e);
-        }
-        tie_carry += tie_chunk;
-        pick_carry += pick_chunk;
     }
 """
 
 
+# A draft tree's selection: blocks past the prefix's `nb` take their scores from `own`, [L, H, 1, extra] (one row's
+# blocks its path completes), instead of a concatenated copy of both.
+_SELECT_OWN_SOURCE = _SELECT_SOURCE.replace(
+    "const uint nb = uint(dims[0]);", "const uint nb = uint(dims[0]) + uint(dims[2]);").replace(
+    "key = qsa_order_key(qsa_block_score(row_scores + e, head_stride, H, div));",
+    """key = qsa_order_key(e < uint(dims[0]) ? qsa_block_score(row_scores + e, head_stride, H, div)
+                                     : qsa_block_score(own + (size_t(row - b * L) * H) * dims[2] + (e - uint(dims[0])),
+                                                       size_t(dims[2]), H, div));""").replace(
+    "const device float* row_scores = scores + (size_t(b) * H * L + (row - b * L)) * nb;",
+    "const device float* row_scores = scores + (size_t(b) * H * L + (row - b * L)) * uint(dims[0]);").replace(
+    "const size_t head_stride = size_t(L) * nb;", "const size_t head_stride = size_t(L) * uint(dims[0]);")
+assert _SELECT_OWN_SOURCE.count("dims[2]") == 3 and _SELECT_OWN_SOURCE.count("dims[0]") == 5
+
+
 @functools.cache
-def _select_kernel():
+def _select_kernel(own = False):
     if not mx.metal.is_available():
         return None
     return mx.fast.metal_kernel(
-        name = "unsloth_qsa_select_blocks", input_names = ["scores", "complete", "divisor", "dims"],
-        output_names = ["out", "scratch"], header = _SELECT_HEADER, source = _SELECT_SOURCE,
+        name = "unsloth_qsa_select_blocks" + "_own" * own, input_names = ["scores", "complete", "divisor", "dims", *["own"] * own],
+        output_names = ["out", "scratch"], header = _SELECT_HEADER, source = _SELECT_OWN_SOURCE if own else _SELECT_SOURCE,
     )
+
+
+@functools.cache
+def _select_threads():
+    # M1/M2 GPUs (g13/g14) cap a pipeline at 896 threads or fewer; the picks do not depend on the size.
+    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+    family = re.match(r"applegpu_g(\d+)", str(info.get("architecture", "")))
+    return 1024 if family is not None and int(family.group(1)) >= 15 else 512
 
 
 @functools.cache
@@ -586,18 +630,23 @@ def _divisor(head_dim):
     return mx.array([math.sqrt(head_dim)], dtype = mx.float32)
 
 
-def select_blocks(scores, complete, topk, head_dim):
+def select_blocks(scores, complete, topk, head_dim, own = None):
     """mlx-vlm QSA block selection on float32 [B, H, L, blocks] scores, one launch; returns [B, L, topk] int32:
-    argpartition's picks among each row's first complete blocks, -1 per missing pick first, then ascending."""
+    argpartition's picks among each row's first complete blocks, -1 per missing pick first, then ascending. With `own`,
+    a one-row-batch tree's [L, H, 1, extra] scores of the blocks each row's path completes follow the prefix's."""
     B, H, L, nb = scores.shape
     if topk < 1:
         raise ValueError(f"Unsloth: QSA block selection needs topk >= 1, got {topk}")
-    out, _ = _select_kernel()(
+    extra = 0 if own is None else own.shape[-1]
+    if own is not None and (B != 1 or own.shape != (L, H, 1, extra)):
+        raise ValueError(f"Unsloth: QSA path block scores {own.shape} do not fit {scores.shape}")
+    threads = _select_threads()
+    out, _ = (_select_kernel() if own is None else _select_kernel(True))(
         inputs = [mx.contiguous(scores), mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
-                  mx.array([nb, L], dtype = mx.int32)],
-        template = [("H", H), ("TOPK", topk)],
-        grid = (1024, B * L, 1), threadgroup = (1024, 1, 1),
-        output_shapes = [(B, L, topk), (B * L, max(nb, 1))], output_dtypes = [mx.int32, mx.uint32],
+                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [mx.contiguous(own)])],
+        template = [("H", H), ("TOPK", topk), ("TG", threads)],
+        grid = (threads, B * L, 1), threadgroup = (threads, 1, 1),
+        output_shapes = [(B, L, topk), (B * L, max(nb + extra, 1))], output_dtypes = [mx.int32, mx.uint32],
     )
     return out
 
@@ -1014,6 +1063,240 @@ def simd_prefill_attention(queries, keys, values, block_indices, query_ends, sca
         grid = (64 * L, keys.shape[1], 1), threadgroup = (64, 1, 1),
         output_shapes = [(1, H, L, D)], output_dtypes = [queries.dtype],
     )[0]
+
+
+# Indexed QSA attention for the few rows of a verify block, split over the picks so a short block fills the GPU: one
+# simdgroup per (SPLIT_BLOCKS picks, row, KV head) scores the KV head's query heads as one 8x8 fragment, fp32 online
+# softmax; a second pass merges the splits in order, so a row's bits depend only on its query, picks and keys.
+_SPLIT_SOURCE = """
+    constexpr int D = D_SIZE;
+    constexpr int BK = 32;
+    constexpr int DC = 32;
+    const ushort lane = thread_index_in_simdgroup;
+    const int split = threadgroup_position_in_grid.x;
+    const int r = threadgroup_position_in_grid.y;
+    const int kvh = threadgroup_position_in_grid.z;
+    const int L = queries_shape[2];
+    const int H = queries_shape[1];
+    const int past = tree_past[0];
+    const int kL = keys_shape[2];
+    const float scale2 = scale[0] * 1.44269504089f;
+    threadgroup T qs[8 * DC];
+    threadgroup T ts[BK * DC];
+    threadgroup int rows[BK];
+
+    // MLX's 8x8 fragment layout (steel/attn/mma.h): this lane holds row fm, columns fn and fn + 1.
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) + ((lane >> 1) & 3);
+    const short fn = (qid & 2) * 2 + (lane & 1) * 2;
+
+    const int qe = query_ends[r];
+    const int complete = qe >> 2;
+    const int ntail = qe - (complete << 2);
+    auto blk = sel + size_t(r) * TOPK;
+    const int A = tree_rows_shape[1];
+    auto path = tree_rows + size_t(r) * A;
+    const int u0 = split * SPLIT_BLOCKS;
+    const int NK = 4 * (min(u0 + SPLIT_BLOCKS, TOPK + 1) - u0);   // the picks, then the partial tail as one more block
+    const device T* qh = queries + (size_t(kvh * GQA) * L + r) * D;
+    const device T* kh = keys + kvh * keys_strides[1];
+    const device T* vh = values + kvh * values_strides[1];
+    const int ks = keys_strides[2], kd = keys_strides[3], vs = values_strides[2], vd = values_strides[3];
+    // Vector loads need every row aligned, which a sliced view's offset or row stride can break.
+    const bool qvec = (reinterpret_cast<ulong>(qh) & (alignof(vec<T, 8>) - 1)) == 0;
+    const bool kvec = kd == 1 && ks % 8 == 0 && (reinterpret_cast<ulong>(kh) & (alignof(vec<T, 8>) - 1)) == 0;
+    const bool vvec = vd == 1 && vs % 8 == 0 && (reinterpret_cast<ulong>(vh) & (alignof(vec<T, 8>) - 1)) == 0;
+
+    simdgroup_matrix<float, 8, 8> o[D / 8];
+    UNROLL for (short d = 0; d < D / 8; d++) o[d] = simdgroup_matrix<float, 8, 8>(0);
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    for (int t0 = 0; t0 < NK; t0 += BK) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      {
+        const int slot = t0 + lane, u = u0 + (slot >> 2), j = slot & 3;
+        int pos = -1;
+        if (slot < NK) {
+          if (u < TOPK) {
+            const int b = blk[u];
+            if (b >= 0 && b < complete) pos = 4 * b + j;
+          } else if (j < ntail) {
+            pos = 4 * complete + j;
+          }
+        }
+        if (pos >= past) pos = pos - past < A ? past + path[pos - past] : -1;
+        rows[lane] = pos < kL ? pos : -1;
+      }
+
+      simdgroup_matrix<float, 8, 8> sc[BK / 8];
+      UNROLL for (short j = 0; j < BK / 8; j++) sc[j] = simdgroup_matrix<float, 8, 8>(0);
+      for (short c = 0; c < D; c += DC) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (int i = lane; i < BK * DC / 8; i += 32) {
+          const int rr = i / (DC / 8), cc = (i % (DC / 8)) * 8;
+          const device T* src = kh + size_t(max(rows[rr], 0)) * ks + size_t(c + cc) * kd;
+          vec<T, 8> x;
+          if (kvec) {
+            x = *(const device vec<T, 8>*)src;
+          } else {
+            UNROLL for (short e = 0; e < 8; e++) x[e] = src[e * kd];
+          }
+          *(threadgroup vec<T, 8>*)(ts + rr * DC + cc) = x;
+        }
+        {
+          const int rr = lane / (DC / 8), cc = (lane % (DC / 8)) * 8;
+          vec<T, 8> x(0);
+          if (rr < GQA) {
+            const device T* src = qh + size_t(rr) * L * D + c + cc;
+            if (qvec) {
+              x = *(const device vec<T, 8>*)src;
+            } else {
+              UNROLL for (short e = 0; e < 8; e++) x[e] = src[e];
+            }
+          }
+          *(threadgroup vec<T, 8>*)(qs + rr * DC + cc) = x;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (short kk = 0; kk < DC; kk += 8) {
+          simdgroup_matrix<float, 8, 8> a;
+          a.thread_elements()[0] = float(qs[fm * DC + kk + fn]);
+          a.thread_elements()[1] = float(qs[fm * DC + kk + fn + 1]);
+          UNROLL for (short j = 0; j < BK / 8; j++) {
+            simdgroup_matrix<float, 8, 8> b;  // b[r][n] = K[key 8j + n][dim kk + r]
+            b.thread_elements()[0] = float(ts[(8 * j + fn) * DC + kk + fm]);
+            b.thread_elements()[1] = float(ts[(8 * j + fn + 1) * DC + kk + fm]);
+            simdgroup_multiply_accumulate(sc[j], a, b, sc[j]);
+          }
+        }
+      }
+
+      float smax = -INFINITY;
+      UNROLL for (short j = 0; j < BK / 8; j++) {
+        UNROLL for (short e = 0; e < 2; e++) {
+          const float x = rows[8 * j + fn + e] >= 0 ? sc[j].thread_elements()[e] * scale2 : -INFINITY;
+          sc[j].thread_elements()[e] = x;
+          smax = metal::max(smax, x);
+        }
+      }
+      const float mnew = metal::max(m, row_max(smax));
+      const float mref = mnew == -INFINITY ? 0.0f : mnew;
+      const float factor = fast::exp2(m - mref);
+      m = mnew;
+      float psum = 0.0f;
+      UNROLL for (short j = 0; j < BK / 8; j++) {
+        UNROLL for (short e = 0; e < 2; e++) {
+          const float p = fast::exp2(sc[j].thread_elements()[e] - mref);
+          sc[j].thread_elements()[e] = p;
+          psum += p;
+        }
+      }
+      l = l * factor + row_sum(psum);
+      UNROLL for (short d = 0; d < D / 8; d++) {
+        o[d].thread_elements()[0] *= factor;
+        o[d].thread_elements()[1] *= factor;
+      }
+
+      UNROLL for (short c = 0; c < D; c += DC) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (int i = lane; i < BK * DC / 8; i += 32) {
+          const int rr = i / (DC / 8), cc = (i % (DC / 8)) * 8;
+          const device T* src = vh + size_t(max(rows[rr], 0)) * vs + size_t(c + cc) * vd;
+          vec<T, 8> x;
+          if (vvec) {
+            x = *(const device vec<T, 8>*)src;
+          } else {
+            UNROLL for (short e = 0; e < 8; e++) x[e] = src[e * vd];
+          }
+          *(threadgroup vec<T, 8>*)(ts + rr * DC + cc) = x;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (short dd = 0; dd < DC; dd += 8) {
+          UNROLL for (short j = 0; j < BK / 8; j++) {
+            simdgroup_matrix<float, 8, 8> b;  // b[r][n] = V[key 8j + r][dim dd + n]
+            b.thread_elements()[0] = float(ts[(8 * j + fm) * DC + dd + fn]);
+            b.thread_elements()[1] = float(ts[(8 * j + fm) * DC + dd + fn + 1]);
+            simdgroup_multiply_accumulate(o[(c + dd) / 8], sc[j], b, o[(c + dd) / 8]);
+          }
+        }
+      }
+    }
+
+    if (fm < GQA) {
+      const size_t at = (size_t(split) * L + r) * H + kvh * GQA + fm;
+      device float* orow = part_o + at * D + fn;
+      UNROLL for (short d = 0; d < D / 8; d++) {
+        orow[8 * d] = o[d].thread_elements()[0];
+        orow[8 * d + 1] = o[d].thread_elements()[1];
+      }
+      if (fn == 0) {
+        part_m[at] = m;
+        part_l[at] = l;
+      }
+    }"""
+
+_SPLIT_MERGE_SOURCE = """
+    const int d = thread_position_in_threadgroup.x;
+    const int at = threadgroup_position_in_grid.y;   // row * heads + head
+    const int splits = part_m_shape[0], L = part_m_shape[1], H = part_m_shape[2];
+    const int stride = L * H;
+    float M = -INFINITY;
+    for (int s = 0; s < splits; s++) M = metal::max(M, part_m[s * stride + at]);
+    const float mref = M == -INFINITY ? 0.0f : M;
+    float den = 0.0f, num = 0.0f;
+    for (int s = 0; s < splits; s++) {
+      const float w = fast::exp2(part_m[s * stride + at] - mref);
+      den += part_l[s * stride + at] * w;
+      num += part_o[size_t(s * stride + at) * D_SIZE + d] * w;
+    }
+    const int r = at / H, head = at - r * H;
+    out[(size_t(head) * L + r) * D_SIZE + d] = static_cast<T>(den == 0.0f ? 0.0f : num / den);"""
+
+SPLIT_BLOCKS = 16  # enough simdgroups to hide latency at 3 to 8 rows, few enough partials to merge
+
+
+@functools.cache
+def _split_kernels():
+    if not mx.metal.is_available():
+        return None
+    return (mx.fast.metal_kernel(
+                name = "unsloth_qsa_split", input_names = ["queries", "keys", "values", "sel", "query_ends", "tree_rows",
+                                                          "tree_past", "scale"],
+                output_names = ["part_o", "part_m", "part_l"], header = _SIMD_PREFILL_HEADER, source = _SPLIT_SOURCE,
+                ensure_row_contiguous = False),
+            mx.fast.metal_kernel(
+                name = "unsloth_qsa_split_merge", input_names = ["part_o", "part_m", "part_l"], output_names = ["out"],
+                source = _SPLIT_MERGE_SOURCE))
+
+
+def split_attention_supported(queries, keys, values, block_size):
+    """Whether `split_attention` covers this indexed QSA call."""
+    B, H, L, D = queries.shape
+    KV = keys.shape[1]
+    return (B == 1 and block_size == 4 and D % 32 == 0 and D <= 256 and H % KV == 0 and H // KV <= 8
+            and values.shape[1] == KV and keys.shape[-1] == values.shape[-1] == D
+            and queries.dtype in (mx.bfloat16, mx.float16) and keys.dtype == values.dtype == queries.dtype)
+
+
+def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False):
+    """mlx-vlm's indexed QSA attention (inexact: fp32 sums in another order), for `split_attention_supported` calls. With
+    `rows` and `past` (a draft tree's path table and prefix), a key position p >= past reads past + rows[row, p - past].
+    `ascending` picks skip the sort that makes a row's sums independent of its picks' order."""
+    _, H, L, D = queries.shape
+    topk, kv = block_indices.shape[-1], keys.shape[1]
+    splits = -(-(topk + 1) // SPLIT_BLOCKS)
+    if rows is None:
+        rows, past = mx.zeros((L, L), mx.int32), mx.array([keys.shape[2]], mx.int32)
+    first, merge = _split_kernels()
+    o, m, l = first(
+        inputs = [mx.contiguous(queries), keys, values, mx.contiguous(block_indices.astype(mx.int32) if ascending else mx.sort(block_indices.astype(mx.int32), axis = -1)),
+                  mx.contiguous(query_ends.astype(mx.int32)), mx.contiguous(rows.astype(mx.int32)), past,
+                  mx.array([scale], dtype = mx.float32)],
+        template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS)],
+        grid = (32 * splits, L, kv), threadgroup = (32, 1, 1),
+        output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
+    return merge(inputs = [o, m, l], template = [("T", queries.dtype), ("D_SIZE", D)], grid = (D, L * H, 1),
+                 threadgroup = (D, 1, 1), output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
 
 def probe_fast_prefill():
