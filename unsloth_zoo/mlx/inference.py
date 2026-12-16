@@ -247,6 +247,7 @@ def _staged_ready():
 
 
 _STAGED_SUBMIT_ROOTS = 40
+_STAGED_FORWARD_ROWS = 64
 
 
 def _staged_forward_rows(inputs):
@@ -255,7 +256,7 @@ def _staged_forward_rows(inputs):
         return 0
     batch, rows = inputs.shape
 
-    if batch != 1 or not 0 < rows <= offload._STAGED_ROWS:
+    if batch != 1 or not 0 < rows <= _STAGED_FORWARD_ROWS:
         return 0
     return rows
 
@@ -265,13 +266,10 @@ def _simd_matrix_gpu():
 
 
 @functools.cache
-def _staged_submit_window(plain = False):
+def _staged_submit_window():
     if mx.__version__ != "0.32.5":
         return 0
-    if not mx.metal.is_available():
-        return 0
-    # Tensor-unit GPUs hold one-row plain steps only; their speculative forwards keep submitting per layer.
-    if not (_simd_matrix_gpu() or plain and nax._gpu_generation() is not None):
+    if not mx.metal.is_available() or nax._gpu_generation() is None:
         return 0
     return _STAGED_SUBMIT_ROOTS
 
@@ -7711,8 +7709,7 @@ class _RoutedExperts:
         return plan
 
     def plain(self, block, x, native):
-        if (x.ndim != 3 or x.shape[:2] != (1, 1) or block.training
-                or "_unsloth_speculative_call" in block.__dict__):
+        if x.ndim != 3 or x.shape[:2] != (1, 1) or block.training:
             return None
         if self.plain_plan is not None and self._checked(self.plain_plan, block) is None:
             self.plain_plan, self.plain_built = None, False
@@ -7743,8 +7740,7 @@ class _RoutedExperts:
     def batch(self, block, x, native):
         # Batched decode rows [B, 1, H]: the verify-width kernels, checked against native at this shape.
         rows = x.shape[0]
-        if (x.ndim != 3 or x.shape[1] != 1 or not 1 < rows <= _BATCH_FUSED_ROWS or block.training
-                or "_unsloth_speculative_call" in block.__dict__):
+        if x.ndim != 3 or x.shape[1] != 1 or not 1 < rows <= _BATCH_FUSED_ROWS or block.training:
             return None
         plan = self._width_plan(block, rows, batched = True)
         if plan is None:
@@ -13419,17 +13415,18 @@ def _build_exact_verify_class(base, name, *cache_key):
         _VERIFY_STATE.verify_checks = {}
         _VERIFY_STATE.serving = bool(getattr(language_model, "_unsloth_verify_scopes", 0)
                                      and not language_model.training and _verify_bindings_intact(bindings))
-        _VERIFY_STATE.plain_decode = "_unsloth_speculative_call" not in language_model.__dict__
+        inputs = args[0] if args else kwargs.get("inputs")
         # The entry also runs decode steps: only a block some cache holds a speculative window for is taped.
-        _VERIFY_STATE.tapes = ([] if _VERIFY_STATE.serving and taped is not None
-                               and any(getattr(entry, "history_capacity", 0) for entry in kwargs.get("cache") or ())
+        windowed = any(getattr(entry, "history_capacity", 0) for entry in kwargs.get("cache") or ())
+        # A speculative call's single-token decode step takes the plain decode routes; its verify blocks keep theirs.
+        _VERIFY_STATE.plain_decode = ("_unsloth_speculative_call" not in language_model.__dict__
+                                      or (getattr(inputs, "ndim", 0) == 2 and inputs.shape[1] == 1 and not windowed))
+        _VERIFY_STATE.tapes = ([] if _VERIFY_STATE.serving and taped is not None and windowed
                                and _verify_bindings_intact(tape_bindings) else None)
         outer_fills, outer_held, outer_after, outer_step = (getattr(offload.STAGED_FILLS, name, True if name == "plain_step" else None)
                                                           for name in ("fills", "held", "submit_after", "plain_step"))
-        inputs = args[0] if args else kwargs.get("inputs")
         staged_rows = _staged_forward_rows(inputs)
-        embeds = args[1] if len(args) > 1 else kwargs.get("inputs_embeds")
-        submit_after = _staged_submit_window(_VERIFY_STATE.plain_decode and staged_rows == 1 and embeds is None)
+        submit_after = _staged_submit_window()
         if _VERIFY_STATE.plain_decode:
             submit_after = submit_after if staged_rows == 1 else 0
         else:
@@ -17676,6 +17673,126 @@ def resident_ple_lookup(model, *, _modules = None):
                     table.__class__ = type(table).__base__
 
 
+_PLE_AHEAD_TOKENS = 256  # a prefill chunk; decode and verify lookups are left alone
+_PLE_AHEAD_PROMPTS = "_unsloth_ple_ahead_prompts"
+
+
+def _ple_host_ids(ngram, tokens, prefix):
+    """`ngram`'s row ids for `tokens` ([1, n]) after the `prefix` ([1, context_len]) history, hashed on the host as the
+    pinned `Qwen4ExpNGramEmbedding.__call__` hashes them on the GPU."""
+    ctx, per, eos = ngram.context_len, ngram.heads_per_ngram, ngram.eos_token_id
+    multipliers = np.asarray(ngram.layer_multipliers).astype(np.uint64)
+    sizes, offsets = np.asarray(ngram.ngram_heads_vocab_sizes), np.asarray(ngram.ngram_heads_offsets)
+    history = np.concatenate([prefix, tokens], axis = 1).astype(np.int64)
+    rows = tokens.shape[1]
+    hashed = history[:, ctx:].astype(np.uint64) * multipliers[0]
+    legal = np.ones(hashed.shape, dtype = bool)
+    blocks = []
+    for shift in range(1, ctx + 1):
+        previous = history[:, ctx - shift:ctx - shift + rows]
+        legal &= previous != eos
+        hashed = hashed ^ (np.where(legal, previous, eos).astype(np.uint64) * multipliers[shift])
+        heads = slice((shift - 1) * per, shift * per)
+        blocks.append(np.remainder(hashed.view(np.int64)[..., None], sizes[heads]) + offsets[heads])
+    return np.concatenate(blocks, axis = -1)
+
+
+@functools.cache
+def _ple_ahead_pool():
+    from concurrent.futures import ThreadPoolExecutor
+    return ThreadPoolExecutor(1, thread_name_prefix = "unsloth-ple-ahead")
+
+
+def note_prefill_prompt(model, token_ids):
+    """Tell `disk_ple_read_ahead` the whole prompt `model` is about to prefill, so its chunks' rows can be read ahead."""
+    prompts = getattr(model, "__dict__", {}).get(_PLE_AHEAD_PROMPTS)
+    if prompts is not None:
+        prompts.append(np.asarray(token_ids, dtype = np.int64).reshape(-1))
+
+
+def _ple_read_ahead(ngram, prompts, input_ids):
+    ids = np.asarray(input_ids[0]).astype(np.int64)
+    n = ids.size
+    for prompt in reversed(prompts):
+        # Chunks follow each other, but a prompt-cache hit prefills from inside the prompt, so find the chunk.
+        if prompt.size < n:
+            continue
+        window = min(n, 16)
+        windows = np.lib.stride_tricks.sliding_window_view(prompt[:prompt.size - n + window], window)
+        starts = np.flatnonzero((windows == ids[:window]).all(axis = 1))
+        start = next((int(s) for s in starts if np.array_equal(prompt[s:s + n], ids)), None)
+        if start is None:
+            continue
+        end = start + n
+        ahead = prompt[end:end + n]
+        if ahead.size:
+            ctx = ngram.context_len
+            prefix = np.concatenate([np.full(max(0, ctx - end), ngram.eos_token_id, np.int64), prompt[max(0, end - ctx):end]])
+            _ple_ahead_pool().submit(_ple_prefetch, ngram, ahead[None], prefix[None])
+        return
+
+
+def _ple_prefetch(ngram, tokens, prefix):
+    try:
+        ngram.ngram_embedding.prefetch(_ple_host_ids(ngram, tokens, prefix))
+    except Exception as error:  # a prefetch only warms the row cache; the lookup reads what it lacks
+        logger.debug("reading disk PLE rows ahead failed: %s", error)
+
+
+@functools.cache
+def _ple_ahead_class(base):
+    def __call__(self, input_ids, cache):
+        out = base.__call__(self, input_ids, cache)
+        prompts = vars(self).get(_PLE_AHEAD_PROMPTS)
+        if (prompts and not self.training and isinstance(input_ids, mx.array) and input_ids.ndim == 2
+                and input_ids.shape[0] == 1 and input_ids.shape[1] >= _PLE_AHEAD_TOKENS):
+            _ple_read_ahead(self, prompts, input_ids)
+        return out
+
+    return type(f"_ReadAhead{base.__name__}", (base,), {"__call__": __call__})
+
+
+@contextmanager
+def disk_ple_read_ahead(model, *, _modules = None):
+    """While a prefill chunk runs, read the next chunk's Qwen4-Exp n-gram rows from disk into the row cache, for prompts
+    `note_prefill_prompt` named. The rows are hashed on the host from the prompt's tokens; lookups still use the ids the
+    model hashes, so outputs are unchanged and a mismatch costs only the reads."""
+    changed = []
+    try:
+        with _PLE_LOOKUP_LOCK:
+            language = sys.modules.get(_PLE_LANGUAGE)
+            ngram_type = getattr(language, "Qwen4ExpNGramEmbedding", None)
+            if ngram_type is not None and _resolved_bindings(_PLE_HASH_CONTRACT) is not None:
+                for _, ngram in _fusion_modules(model, _modules):
+                    table = getattr(ngram, "ngram_embedding", None) if isinstance(ngram, ngram_type) else None
+                    if not isinstance(table, offload.DiskEmbedding) or table._cache is None:
+                        continue
+                    if type(ngram) is ngram_type:
+                        prompts = model.__dict__.setdefault(_PLE_AHEAD_PROMPTS, deque(maxlen = 4))
+                        vars(ngram)[_PLE_AHEAD_PROMPTS] = prompts
+                        ngram.__class__ = _ple_ahead_class(ngram_type)
+                        ngram._unsloth_ple_ahead_scopes = 0
+                    elif "_unsloth_ple_ahead_scopes" in vars(ngram):
+                        # Held by a scope opened on another root: its prompts are noted here too.
+                        model.__dict__[_PLE_AHEAD_PROMPTS] = vars(ngram)[_PLE_AHEAD_PROMPTS]
+                    else:
+                        continue
+                    ngram._unsloth_ple_ahead_scopes += 1
+                    changed.append(ngram)
+        yield model
+    finally:
+        with _PLE_LOOKUP_LOCK:
+            for ngram in reversed(changed):
+                ngram._unsloth_ple_ahead_scopes -= 1
+                if not ngram._unsloth_ple_ahead_scopes:
+                    del ngram._unsloth_ple_ahead_scopes
+                    vars(ngram).pop(_PLE_AHEAD_PROMPTS, None)
+                    if type(ngram) is _ple_ahead_class(type(ngram).__base__):
+                        ngram.__class__ = type(ngram).__base__
+            if changed and not any("_unsloth_ple_ahead_scopes" in vars(n) for n in changed):
+                model.__dict__.pop(_PLE_AHEAD_PROMPTS, None)
+
+
 # mlx-vlm's QSA caches drop every pooled indexer block on trim, so the indexer call after a speculative
 # rollback re-pools the whole context on each QSA layer.
 _QSA_LANGUAGE = "mlx_vlm.models.qwen4_exp.language"
@@ -18295,6 +18412,7 @@ INFERENCE_SCOPES = [
     InferenceScope(fused_decode_attention),
     InferenceScope(exact_ple_row_reads),
     InferenceScope(resident_ple_lookup),
+    InferenceScope(disk_ple_read_ahead),
     InferenceScope(exact_qsa_trim),
     InferenceScope(exact_padded_row_decode),
     InferenceScope(exact_dilated_depthwise_conv),
