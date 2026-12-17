@@ -209,8 +209,10 @@ def test_cached_tokenizer_tool_conversation(repo, call_text):
     assert "TOOLOUT" not in trained and "USERQ" not in trained, trained
 
 
-def test_phi_tool_typed_in_an_answer_is_trained():
-    from tokenizers import Tokenizer, decoders, pre_tokenizers
+# Real Phi-4 tokenizers register "<|tool|>" as a plain added token (special=False), not a special one.
+@pytest.mark.parametrize("tool_special", [True, False])
+def test_phi_tool_typed_in_an_answer_is_trained(tool_special):
+    from tokenizers import AddedToken, Tokenizer, decoders, pre_tokenizers
     from tokenizers.models import BPE
     from transformers import PreTrainedTokenizerFast
 
@@ -219,8 +221,9 @@ def test_phi_tool_typed_in_an_answer_is_trained():
     backend.decoder = decoders.ByteLevel()
     tok = PreTrainedTokenizerFast(
         tokenizer_object = backend, eos_token = "<|endoftext|>",
-        additional_special_tokens = ["<|user|>", "<|assistant|>", "<|tool|>", "<|end|>"],
+        additional_special_tokens = ["<|system|>", "<|user|>", "<|assistant|>", "<|end|>"] + (["<|tool|>"] if tool_special else []),
     )
+    if not tool_special: tok.add_tokens([AddedToken("<|tool|>", special = False, normalized = False)])
     tok.chat_template = (
         "{% for m in messages %}{{ '<|' + m['role'] + '|>' + m['content'] + '<|end|>' }}{% endfor %}"
         "{% if add_generation_prompt %}{{ '<|assistant|>' }}{% endif %}"
@@ -238,3 +241,9 @@ def test_phi_tool_typed_in_an_answer_is_trained():
         {"role": "user", "content": "Q"}, {"role": "assistant", "content": "CALL"},
         {"role": "tool", "content": "RESULT"}, {"role": "assistant", "content": "ANSWER"},
     ]) == "CALL<|end|>ANSWER<|end|>"
+    # A system message after a reply carries Phi-4's tool definitions: neither it nor its "<|tool|>" block is trained.
+    assert trained([
+        {"role": "user", "content": "Q"}, {"role": "assistant", "content": "A1"},
+        {"role": "system", "content": "SYSNOTE <|tool|>DEFS<|/tool|>"},
+        {"role": "user", "content": "Q2"}, {"role": "assistant", "content": "A2"},
+    ]) == "A1<|end|>A2<|end|>"
