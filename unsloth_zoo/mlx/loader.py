@@ -509,6 +509,40 @@ def _unfreeze_dora_magnitudes(model):
     return count
 
 
+def _raise_on_kept_adapter_mismatch(modules, lora_config):
+    """A second get_peft_model keeps the adapters it finds, so a different rank, scale or adapter type would be
+    silently ignored; refuse it like the PEFT path does."""
+    from .utils import _coerce_mlx_lora_scale
+
+    kept = set()
+    for module in modules:
+        lora_a = getattr(module, "lora_a", None)
+        ndim = getattr(lora_a, "ndim", None)
+        # (in, r) for linear / embedding / conv wrappers, (experts, r, in) for switch layers.
+        rank = lora_a.shape[-1] if ndim == 2 else lora_a.shape[-2] if ndim == 3 else None
+        scale = getattr(module, "scale", None)
+        kept.add((
+            rank,
+            None if scale is None else _coerce_mlx_lora_scale(scale),
+            type(module).__name__.startswith("DoRA"),
+        ))
+    requested = (lora_config["rank"], float(lora_config["scale"]), lora_config["use_dora"])
+    if any(
+        (rank is not None and rank != requested[0])
+        or (scale is not None and not math.isclose(scale, requested[1], rel_tol=1e-5))
+        or dora != requested[2]
+        for rank, scale, dora in kept
+    ):
+        found = ", ".join(
+            f"r={rank}, scale={scale}, use_dora={dora}" for rank, scale, dora in sorted(kept, key=str)
+        )
+        raise TypeError(
+            "Unsloth: Your model already has LoRA adapters. Your new parameters are different. "
+            f"Found {found}; requested r={requested[0]}, scale={requested[1]}, use_dora={requested[2]}. "
+            "Pass the adapter's own r, lora_alpha, use_rslora and use_dora, or reload the base model."
+        )
+
+
 def _mlx_dora_wrapper_type(module, path):
     import mlx.nn as nn
 
@@ -11339,11 +11373,58 @@ class FastMLXModel:
                     "Train the language tower only, or use use_dora=False."
                 )
 
+        # A reloaded adapter, or this call run twice: a second wrap saves a tree that cannot be reloaded. Matched by
+        # wrapper class name, since some base architectures carry lora_a / lora_b layers of their own.
+        from .utils import iter_mlx_lora_modules
+        kept = [
+            (name, module) for name, module in iter_mlx_lora_modules(model)
+            if type(module).__name__.startswith(("LoRA", "DoRA"))
+        ] if hasattr(model, "named_modules") else []
+        has_adapters = len(kept) > 0
+        if has_adapters:
+            _raise_on_kept_adapter_mismatch([module for _name, module in kept], lora_config)
+            if qat_scheme not in (None, False):
+                from .qat import validate_mlx_qat_targets
+                # Every kept wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).
+                from mlx_lm.tuner.lora import LoRALinear
+                validate_mlx_qat_targets(
+                    [(name, module.linear if isinstance(module, LoRALinear) else module) for name, module in kept],
+                    qat_scheme,
+                )
+
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
         repack = sys.modules.get(f"{__package__}.repack")
         if repack is not None:
             repack.restore_model(model)
-        if is_vlm:
+        if has_adapters:
+            print("Unsloth: Already have LoRA adapters! We shall skip this step.")
+            # The kept adapters train again, even when the model was frozen after they were added.
+            # Only the adapters (and full modules, requested now or by the call that added them) train, as on the
+            # other branches; a stock mlx-lm adapter load leaves the base trainable.
+            if _cpt_full_specs:
+                model._unsloth_cpt_full_module_weight_keys = _full_module_weight_keys(model, _cpt_full_specs)
+            kept_full = set(getattr(model, "_unsloth_cpt_full_module_weight_keys", None) or ())
+            import mlx.utils
+            trained_before = [k for k, _v in mlx.utils.tree_flatten(model.trainable_parameters())]
+            model.freeze()
+            model.unfreeze(keys=["lora_a", "lora_b"], strict=False)
+            _unfreeze_dora_magnitudes(model)
+            _unfreeze_full_modules(_cpt_full_specs)
+            modules = dict(model.named_modules())
+            if kept_full and not _cpt_full_specs:
+                for key in kept_full:
+                    module = modules.get(key.rpartition(".")[0])
+                    if module is not None:
+                        module.unfreeze(keys=[key.rpartition(".")[2]], recurse=False)
+            # Reloaded PEFT full-state modules: modules_to_save always train, the rest only if they trained before.
+            from .utils import _full_state_base_module
+            for path, origin in dict(getattr(model, "_unsloth_full_state_modules", None) or {}).items():
+                module = modules.get(path)
+                if module is not None and (
+                    origin == "modules_to_save" or any(k.startswith(f"{path}.") for k in trained_before)
+                ):
+                    (module if origin == "modules_to_save" else _full_state_base_module(module)).unfreeze()
+        elif is_vlm:
             # Decide, and refuse, before anything is modified.
             _vlm_group_lora(
                 model, lora_config, target_modules, vision_flag=vision_flag,
@@ -11519,14 +11600,20 @@ class FastMLXModel:
                 _unfreeze_dora_magnitudes(model)
             _unfreeze_full_modules(_cpt_full_specs)
 
-        _apply_mlx_lora_initialization(model, init_lora_weights)
+        if not has_adapters:
+            _apply_mlx_lora_initialization(model, init_lora_weights)
         # Adapters are invisible to a cached weight fusion.
         _disable_fused_input_projections(model)
 
         if qat_scheme not in (None, False):
-            from .qat import apply_mlx_qat
-            # Text-only VLMs: only the validated language tower is simulated.
-            apply_mlx_qat(model.language_model if is_vlm else model)
+            from .qat import _QAT_FLAG, apply_mlx_qat
+            # Kept adapters a previous call already put under QAT need nothing more.
+            qat_done = has_adapters and all(
+                getattr(module, _QAT_FLAG, False) for _name, module in kept if hasattr(module, "linear")
+            )
+            if not qat_done:
+                # Text-only VLMs: only the validated language tower is simulated.
+                apply_mlx_qat(model.language_model if is_vlm else model)
 
         # Gradient checkpointing: "mlx"/True -> apply; False/"none" -> skip.
         if isinstance(use_gradient_checkpointing, str):
