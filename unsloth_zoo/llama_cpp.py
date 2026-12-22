@@ -5992,6 +5992,60 @@ def _probe_child_gguf(python_exe, env, requirements, converter_location = None, 
     return None
 
 
+def _find_tokenizer_model(source, options, token, sentencepiece):
+    if not source or not isinstance(source, (str, os.PathLike)):
+        return None
+    source = os.fspath(source)
+    if os.path.isdir(source):
+        path = Path(source) / (options.get("subfolder") or "") / "tokenizer.model"
+        return path if path.is_file() else None
+    if os.path.isabs(source) or source.startswith("."):
+        return None
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+    try:
+        return Path(hf_hub_download(repo_id = source, filename = "tokenizer.model", token = token, **options))
+    except LocalEntryNotFoundError:
+        if sentencepiece:
+            raise  # Offline: unknown, not absent.
+    except EntryNotFoundError:
+        pass
+    return None
+
+
+def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = None, copy_model = True, base_source = None):
+    # Transformers 5 saves neither file; without both, llama.cpp stores chat tokens as NORMAL and splits them.
+    try:
+        tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
+        model = Path(directory) / "tokenizer.model"
+        config = Path(directory) / "tokenizer_config.json"
+        if not model.is_file():
+            if not copy_model:
+                return
+            backend = getattr(getattr(tokenizer, "backend_tokenizer", None), "model", None)
+            sentencepiece = bool(getattr(backend, "byte_fallback", False))
+            options = getattr(tokenizer, "_unsloth_tokenizer_source_kwargs", {})
+            path = _find_tokenizer_model(getattr(tokenizer, "name_or_path", None), options, token, sentencepiece)
+            if path is None and base_source is not None and sentencepiece:
+                path = _find_tokenizer_model(*base_source, token, sentencepiece)
+            if path is None:
+                return
+            _atomic_write_bytes(model, path.read_bytes())
+
+        if not config.is_file():
+            return
+        decoder = {str(i): t.__getstate__() for i, t in getattr(tokenizer, "added_tokens_decoder", {}).items()}
+        if not decoder:
+            return
+        data = json.loads(config.read_text(encoding = "utf-8"))
+        if data.get("added_tokens_decoder") != decoder:
+            data["added_tokens_decoder"] = decoder
+            _atomic_write_bytes(config, (json.dumps(data, indent = 2, ensure_ascii = False) + "\n").encode("utf-8"))
+    except Exception as exc:
+        logger.warning("Unsloth: Could not restore SentencePiece tokenizer assets in %s, so a GGUF made from it may split "
+                       "chat tokens: %s", directory, exc)
+
+
 def loaded_remote_code(*objects):
     """True when a model / tokenizer class comes from transformers_modules: the load ran (and so approved) auto_map
     code, or the model carries the loader's `_unsloth_trust_remote_code` stamp."""
