@@ -42,11 +42,11 @@ def _deepseek_v4():
 
 def _minimax_m3_vl():
     from transformers import MiniMaxM3SparseForConditionalGeneration, MiniMaxM3VLConfig
+    # transformers up to 5.25 only knows this name, newer ones map it to indexed_attention.
     text = dict(_COMMON, num_key_value_heads = 2, head_dim = 8, intermediate_size = 32, dense_intermediate_size = 32,
                 shared_intermediate_size = 32, num_local_experts = 4, num_experts_per_tok = 2, rotary_dim = 8,
                 index_head_dim = 8, index_n_heads = 2, index_block_size = 4, index_topk_blocks = 2,
-                # As released checkpoints say it; transformers renamed the layer type this turns into.
-                sparse_attention_config = {"sparse_attention_freq": [1, 1]}, mlp_layer_types = ["dense"] * 2, max_position_embeddings = 256,
+                layer_types = ["minimax_m3_sparse"] * 2, mlp_layer_types = ["dense"] * 2, max_position_embeddings = 256,
                 rope_parameters = _ROPE)
     vision = dict(hidden_size = 32, intermediate_size = 32, num_attention_heads = 4, num_hidden_layers = 1, image_size = 56)
     return MiniMaxM3SparseForConditionalGeneration, MiniMaxM3VLConfig(

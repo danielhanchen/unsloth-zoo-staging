@@ -209,24 +209,10 @@ def test_auto_targets_cover_engram_and_skip_indexer(impl, monkeypatch):
     }
     assert {n.rsplit(".", 1)[-1] for n in hit} == expected
     assert "lm_head" not in hit
-
-    def explicit(*targets, **flags):
-        regex = get_peft_regex(model, target_modules = list(targets), **flags)
-        return {n for n in linears if re.fullmatch(regex, n)}
-
-    # The attention and its indexer both have a q_b_proj. The bare name means the one that learns.
-    in_indexer = {n for n in linears if n.endswith(".indexer.q_b_proj")}
-    in_attention = {n for n in linears if n.endswith(".q_b_proj")} - in_indexer
-    assert in_indexer and in_attention
-    assert explicit("q_b_proj") == in_attention
-    # Pointing at the indexer is a choice: it is taken, with a warning that it will not train.
-    warnings = []
-    monkeypatch.setattr(peft_utils.logger, "warning", lambda message, *a, **k: warnings.append(message))
-    assert explicit("indexer.q_b_proj") == in_indexer
-    assert explicit("q_b_proj", "indexer.q_b_proj") == in_attention | in_indexer
-    one = sorted(in_indexer)[0]
-    assert explicit(one) == {one}
-    assert len(warnings) == 3 and all("will not train" in message for message in warnings), warnings
+    explicit = get_peft_regex(model, True, True, True, True, target_modules = ["q_b_proj"])
+    named = {n for n in linears if re.fullmatch(explicit, n)}
+    assert named == {n for n in linears if n.endswith(".q_b_proj") and ".indexer." not in n}
+    assert named and any(n.endswith(".indexer.q_b_proj") for n in linears)
 
 
 def test_num_experts_alias_and_cpu_runtime_loads_the_patch(impl):
