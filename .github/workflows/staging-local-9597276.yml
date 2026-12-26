@@ -1,0 +1,84 @@
+name: local tests 9597276
+'on':
+  push:
+    branches:
+    - pr-9597276-localtests-ci
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  ubuntu-latest:
+    name: ubuntu-latest ${{ matrix.arm }} ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+      UNSLOTH_ZOO_DISABLE_GPU_INIT: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - arm: head
+          sha: 47d4a07809dc16044a69a43d60dd55e352bcf34f
+          kind: named
+          shard: named
+          list: '-'
+          part: 1
+        - arm: base
+          sha: 3edd3b1fcfc7d43f6ce4118cdab1dc6350e94864
+          kind: named
+          shard: named
+          list: '-'
+          part: 1
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        path: _st
+        ref: ${{ github.sha }}
+        sparse-checkout: .github/staging-local
+    - name: Lists
+      run: mkdir -p "$RUNNER_TEMP/st"; date +%s > "$RUNNER_TEMP/st/job.begin"; mv "_st/.github/staging-local" "$RUNNER_TEMP/st_lists"; rm -rf _st
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: ${{ matrix.sha }}
+    - name: Tree
+      run: test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.12'
+    - run: python -m pip install -e . pytest pytest-asyncio pytest-timeout && python -m pip install --no-deps git+https://github.com/unslothai/unsloth
+    - run: python -m pip install torch transformers==5.27.1 peft trl accelerate datasets triton bitsandbytes sentencepiece protobuf psutil
+    - name: Tests 1
+      if: ${{ !cancelled() }}
+      run: 'cd "$GITHUB_WORKSPACE"; cd .
+
+        : > "$RUNNER_TEMP/st/args.txt"
+
+        while IFS= read -r f || [ -n "$f" ]; do f="${f%$''\r''}"; if [ -f "$f" ]; then printf ''%s\n'' "$f" >> "$RUNNER_TEMP/st/args.txt"; fi; done < "$RUNNER_TEMP/st_lists/named-ubuntu-latest-1.${{ matrix.part }}.txt"
+
+        wc -l < "$RUNNER_TEMP/st/args.txt"
+
+        if [ ! -s "$RUNNER_TEMP/st/args.txt" ]; then echo "none of these files exist in this commit"; echo absent > "$RUNNER_TEMP/st/named1.absent"; exit 0; fi
+
+        trap ''echo $? > "$RUNNER_TEMP/st/named1.rc"'' EXIT
+
+        python -I -c "import importlib.metadata as m; print(*m.packages_distributions(), sep=chr(10))" >> "$RUNNER_TEMP/st/modules.txt" || true
+
+        date +%s > "$RUNNER_TEMP/st/named1.begin"
+
+        ST_PYTHONPATH="${PYTHONPATH:-}" PYTHONPATH="$RUNNER_TEMP/st_lists" python -m pytest --junitxml="$RUNNER_TEMP/st/named1.xml" -p st_clock @"$RUNNER_TEMP/st/args.txt" -q -rs --tb=short --timeout=330 --timeout-method=thread --continue-on-collection-errors'
+    - name: End
+      if: always()
+      run: date +%s > "$RUNNER_TEMP/st/job.end"
+    - name: Results
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: st-${{ matrix.arm }}-ubuntu-latest-${{ matrix.shard }}
+        path: ${{ runner.temp }}/st/
+        retention-days: 1

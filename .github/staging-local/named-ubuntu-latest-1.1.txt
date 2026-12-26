@@ -1,0 +1,9 @@
+tests/test_qwen4_qsa_doc_flex.py
+tests/test_flex_latch_layer_major.py
+tests/test_block_swap_layer_major.py
+tests/test_block_swap_layer_major_carried_state.py
+tests/test_block_swap_layer_major_gc_rounding.py
+tests/test_block_swap_layer_major_moe.py
+tests/test_block_swap_layer_major_provider.py
+tests/test_block_swap_layer_major_review.py
+tests/test_block_swap_layer_major_structure.py
