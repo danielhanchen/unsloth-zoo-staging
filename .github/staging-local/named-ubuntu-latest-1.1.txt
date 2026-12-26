@@ -1,0 +1,14 @@
+tests/test_timm_only_for_timm_models.py
+tests/test_compiler_timm_rms_norm2d_dtype.py
+tests/test_per_layer_input_gradient.py
+tests/test_gemma3n_kv_sharing_without_cache.py
+tests/test_gemma3n_rmsnorm_with_scale.py
+tests/test_gemma4_added_token_rows.py
+tests/test_temporary_patches_imports.py
+tests/test_temporary_patches_exhaustive.py
+tests/test_upstream_source_patterns.py
+tests/test_upstream_signatures.py
+tests/test_compile_disable_partial.py
+tests/test_compiler_rewriter_exhaustive.py
+tests/test_missing_parent_package_is_drift.py
+tests/test_compiler_dynamic_exec.py
