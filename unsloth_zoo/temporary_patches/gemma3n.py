@@ -11,7 +11,11 @@ from .utils import (
     KWARGS_TYPE,
     raise_error,
 )
+from unsloth_zoo.import_hooks import when_imported
 import contextlib
+
+# Importing Gemma 3n imports timm, about a second at every `import unsloth`: its patches wait for its first use.
+_MODELING = "transformers.models.gemma3n.modeling_gemma3n"
 
 def _fp32_autocast(device_type):
     # float32 autocast is CUDA only; elsewhere it disables the enclosing autocast and fp32 x bf16 weights raise.
@@ -129,6 +133,7 @@ pass
 
 
 def patch_Gemma3nTextAltUp_functions():
+    if when_imported(_MODELING, patch_Gemma3nTextAltUp_functions): return
     try:
         import transformers.models.gemma3n.modeling_gemma3n
         from transformers.models.gemma3n.modeling_gemma3n import Gemma3nTextAltUp
@@ -145,6 +150,7 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma3nTextAltUp_functions)
 
 def patch_Gemma3nModel_get_placeholder_mask():
+    if when_imported(_MODELING, patch_Gemma3nModel_get_placeholder_mask): return
     try:
         import transformers.models.gemma3n.modeling_gemma3n
         from transformers.models.gemma3n.modeling_gemma3n import Gemma3nModel
@@ -299,6 +305,7 @@ pass
 
 def patch_Gemma3nTextAttention_kv_sharing():
     # transformers <= 5.5 shares KV only through the cache, which uncached training lacks.
+    if when_imported(_MODELING, patch_Gemma3nTextAttention_kv_sharing): return
     try:
         import inspect
         import transformers.models.gemma3n.modeling_gemma3n as modeling

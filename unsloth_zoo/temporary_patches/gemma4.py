@@ -874,9 +874,13 @@ def patch_added_token_per_layer_rows():
     """Added tokens get the pad row of the per-layer table, as image and audio tokens do: transformers' noise there is never saved."""
     import functools
     import importlib
+    from unsloth_zoo.import_hooks import when_imported
     for family in ("gemma4", "gemma3n"):
+        name = f"transformers.models.{family}.modeling_{family}"
+        # Gemma 3n would import timm for every model.
+        if family == "gemma3n" and when_imported(name, patch_added_token_per_layer_rows): continue
         try:
-            module = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
+            module = importlib.import_module(name)
         except ImportError:
             continue
         # Gemma 3n without the resize needs nothing: its forward sends ids past the table to row 0.

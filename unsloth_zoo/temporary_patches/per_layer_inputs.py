@@ -73,10 +73,14 @@ def _read_as_slices(original):
 
 def patch_per_layer_input_gradient():
     import importlib
+    from unsloth_zoo.import_hooks import when_imported
     patched = False
     for family, name in (("gemma4", "Gemma4TextModel"), ("gemma3n", "Gemma3nTextModel")):
+        modeling = f"transformers.models.{family}.modeling_{family}"
+        # Gemma 3n would import timm for every model.
+        if family == "gemma3n" and when_imported(modeling, patch_per_layer_input_gradient): continue
         try:
-            cls = getattr(importlib.import_module(f"transformers.models.{family}.modeling_{family}"), name)
+            cls = getattr(importlib.import_module(modeling), name)
         except (ImportError, AttributeError):
             continue
         original = cls.__dict__.get("project_per_layer_inputs")

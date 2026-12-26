@@ -45,6 +45,7 @@ from .utils import (
     get_lock,
 )
 from .log import logger
+from .import_hooks import when_imported
 try:
     import triton
 except ImportError:  # AMD Windows / CPU wheels ship no Triton
@@ -5547,6 +5548,12 @@ pass
 
 
 def compile_timm_models(UNSLOTH_ENABLE_LOGGING, torch_compile_options):
+    # Text models never use timm, so its import is left to the first model that does.
+    if when_imported(
+        "timm",
+        functools.partial(compile_timm_models, UNSLOTH_ENABLE_LOGGING, torch_compile_options),
+    ):
+        return
     try:
         import timm
     except:
