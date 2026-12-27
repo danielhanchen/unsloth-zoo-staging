@@ -138,6 +138,7 @@ def chunk_fwd_kernel_o(
     USE_G_GAMMA: tl.constexpr,  # constant per-head decay
     STATE_V_FIRST: tl.constexpr,  # state layout is [V, K]
     IS_VARLEN: tl.constexpr,  # cu_seqlens given
+    PRESCALE: tl.constexpr = False,
 ):
     i_v, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
@@ -209,9 +210,10 @@ def chunk_fwd_kernel_o(
     p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
 
     b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
-    # to fix mma -> mma layout conversion
-    # already solved by triton v3.2 or higher
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    if PRESCALE:
+        b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
+    else:
+        b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
@@ -272,6 +274,7 @@ def chunk_bwd_kernel_dqkwg(
     USE_DW: tl.constexpr,  # compute dw
     STATE_V_FIRST: tl.constexpr,  # state layout is [V, K]
     IS_VARLEN: tl.constexpr,  # cu_seqlens given
+    PRESCALE: tl.constexpr = False,
 ):
     i_k, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // HV, i_bh % HV
@@ -409,10 +412,15 @@ def chunk_bwd_kernel_dqkwg(
 
     else:
         b_ds = tl.where(m_A, b_ds, 0)
-        b_ds = b_ds.to(b_k.dtype)
-        b_dq += tl.dot(b_ds, b_k)
-        b_dk += tl.dot(tl.trans(b_ds), b_q) * scale
-        b_dq *= scale
+        if PRESCALE:
+            b_ds = (b_ds * scale).to(b_k.dtype)
+            b_dq = b_dq * scale + tl.dot(b_ds, b_k)
+            b_dk += tl.dot(tl.trans(b_ds), b_q)
+        else:
+            b_ds = b_ds.to(b_k.dtype)
+            b_dq += tl.dot(b_ds, b_k)
+            b_dk += tl.dot(tl.trans(b_ds), b_q) * scale
+            b_dq *= scale
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_qk)
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_qk)
 
@@ -649,6 +657,7 @@ def chunk_fwd_o(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         scale=scale,
+        PRESCALE=v.dtype == torch.float16 and abs(scale) < 1,
         T=T,
         H=H,
         HV=HV,
@@ -887,6 +896,7 @@ def chunk_bwd_dqkwg(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         scale=scale,
+        PRESCALE=g is None and g_gamma is None and k.dtype == torch.float16 and abs(scale) < 1,
         B=B,
         T=T,
         H=H,
