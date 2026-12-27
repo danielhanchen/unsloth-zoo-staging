@@ -861,6 +861,20 @@ def _auto_loss(tok, messages, **kwargs):
     return tok.decode([i for i in labels if i != -100])
 
 
+@pytest.mark.parametrize("prompt", ["<|assistant|>", "<|assistant|>\n"])
+def test_eos_opens_user_turn(prompt):
+    tok = _tokenizer(("<|user|>", "<|assistant|>"))
+    tok.eos_token = "<|user|>"
+    tok.chat_template = (
+        "[gMASK]<sop>{% for m in messages %}{{ '<|' + m.role + '|>\\n' + m.content }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ " + repr(prompt) + " }}{% endif %}"
+    )
+    assert get_chat_template_parts(tok) == ("<|user|>\n", "<|assistant|>\n")
+    answer = "- red\n- green\n- blue"
+    pair = [{"role": "user", "content": "List colors"}, {"role": "assistant", "content": answer}]
+    assert _auto_loss(tok, pair * 2) == answer + tok.eos_token + answer
+
+
 def test_marker_with_fused_initial_prefix():
     from tokenizers import Tokenizer, models, normalizers
     from transformers import PreTrainedTokenizerFast
