@@ -5303,6 +5303,67 @@ def _minicpmo_mlx_sanitize_adapter(original):
     return patched
 
 
+def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
+    """V4 blends each pool of 4 tokens with the 4 before; mlx-vlm's cache forgets those between calls, so for every pool of a reply."""
+    if model_type != "deepseek_v4":
+        return
+    try:
+        from mlx_vlm.models.cache import CacheList, PoolingCache, RotatingKVCache
+        from mlx_vlm.models.deepseek_v4 import language
+    except ImportError:
+        return
+    if getattr(language, "_unsloth_pool_overlap", False):
+        return
+    import mlx.core as mx
+
+    def forgets():
+        compressor, cache = _deepseek_v4_tiny_attention(language).compressor, PoolingCache(4)
+        row = mx.arange(64.0).reshape(1, 8, 8) / 64
+        compressor(row[:, :4], cache, 0)
+        return not mx.allclose(compressor(row[:, 4:], cache, 4), compressor(row, None, 0), atol = 1e-3)
+
+    class Overlap:
+        def __init__(self, pools, before):
+            self.pools, self.before, self.make_mask = pools, before, pools.make_mask
+
+        def accumulate_windows(self, kv, gate, offset):
+            pools, before, ratio = self.pools, self.before, self.pools.ratio
+            started = kv.shape[1] + mx.array(pools.remainder).reshape(-1, 1)
+            before.update_and_fetch(kv[:, None], gate[:, None])
+            kv, gate, base = pools.accumulate_windows(kv, gate, offset)
+            if not kv.shape[1]:
+                return kv, gate, base
+            # The full window before the new ones goes in front; update_and_fetch drops the pool that starts with it.
+            at = (before._idx - started - ratio + mx.arange(ratio)) % before.keys.shape[2]
+            kv_before, gate_before = (mx.take_along_axis(x[:, 0], at[..., None], axis = 1) for x in (before.keys, before.values))
+            gate_before = mx.where(mx.array(pools.offset).reshape(-1, 1, 1) > 0, gate_before, -mx.inf)
+            return mx.concatenate([kv_before, kv], axis = 1), mx.concatenate([gate_before, gate], axis = 1), base - ratio
+
+        def update_and_fetch(self, pooled):
+            return self.pools.update_and_fetch(pooled[:, 1:])
+
+    def overlapping(attention, cache):
+        if isinstance(cache, CacheList) and len(cache.caches) == 5:
+            local, pools, index, before, index_before = cache.caches
+            return local, Overlap(pools, before), Overlap(index, index_before)
+        return cache
+
+    if forgets():
+        _wrap_deepseek_v4_caches(language, overlapping)
+        stock_make_cache = language.LanguageModel.make_cache
+
+        def make_cache(self):
+            caches = stock_make_cache(self)
+            for entry in caches:
+                pools = entry.caches[1:] if isinstance(entry, CacheList) else ()
+                if [pool.ratio for pool in pools] == [4, 4]:
+                    entry.caches = (*entry.caches, *(RotatingKVCache(max_size = 8) for _ in pools))
+            return caches
+
+        language.LanguageModel.make_cache = make_cache
+    language._unsloth_pool_overlap = True
+
+
 def _ensure_minicpmo_mlx_sanitize(model_type: str) -> None:
     """Preserve converted MiniCPM weights in unconditional sanitize loaders."""
 
@@ -11346,6 +11407,7 @@ class FastMLXModel:
             _ensure_minicpmv4_7_text_positions(model_type)
             _ensure_audio_conv_sanitize(model_type)
             _ensure_qwen3_omni_audio_per_clip(model_type)
+            _ensure_deepseek_v4_pool_overlap(model_type)
             _ensure_omlx_layout(model_type)
             _ensure_native_vlm_weight_names(model_type)
             _ensure_vlm_checkpoint_quantization()
