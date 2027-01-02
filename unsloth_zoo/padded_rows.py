@@ -230,7 +230,6 @@ def drop_padding(dataset, processing_class, collator = None, completion_only = T
         made = {name: drop_padding(rows, processing_class, collator, completion_only, keeps_columns) for name, rows in dataset.items()}
         return dataset if all(made[name] is rows for name, rows in dataset.items()) else made
     if not isinstance(dataset, (Dataset, IterableDataset)): return dataset
-    # Unsloth's trainers remember the columns: a shuffled stream fills its whole buffer for one row.
     names = dataset.column_names
     if names is None: names = (getattr(dataset, "__dict__", None) or {}).get("_unsloth_columns")
     if names is None: names = list(next(iter(dataset), {}))
