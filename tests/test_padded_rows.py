@@ -304,7 +304,7 @@ def test_a_stream_with_known_columns_is_not_read_to_be_prepared(mask):
     collator = DataCollatorForLanguageModeling(SimpleNamespace(mask_token = "<m>", pad_token = "<pad>"), mlm = False)
     stream = datasets.IterableDataset.from_generator(rows)
     given = list(next(iter(stream)))
-    stream._unsloth_columns, reads[:] = list(given), []  # as Unsloth's trainers leave it
+    stream._unsloth_columns, reads[:] = list(given), []
     made = drop_padding(stream, tokenizer, collator, completion_only = False)
     assert not reads
     want_cols = [name for name in given if name != "completion_mask"]
