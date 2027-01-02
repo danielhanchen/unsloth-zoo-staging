@@ -348,6 +348,7 @@ jobs:
               tests/test_gemma3n_kv_sharing_without_cache.py \
               tests/test_gemma3n_rmsnorm_with_scale.py \
               tests/test_mlx_gkd_guards.py \
+              tests/test_mlx_metal_addrspace_source.py \
               tests/test_output_collector_compile.py \
               tests/test_cpu_loader_prequantized_checkpoint.py \
               tests/test_cpu_full_finetuning_precision.py \
