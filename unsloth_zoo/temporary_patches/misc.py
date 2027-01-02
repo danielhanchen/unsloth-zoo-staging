@@ -838,6 +838,25 @@ def _flash_sdpa_takes_causal(config, embeds):
 _MODEL_SPANS_DEVICES = weakref.WeakKeyDictionary()
 
 
+def _gpu_of_weights_in_ram(module):
+    """{id(weight): GPU its layer runs on} for offloaded CPU weights; None for an embedding, which has no attention."""
+    runs_on = {}
+    for child in module.modules():
+        state = child.__dict__.get("_unsloth_fp8_lora", None)
+        weight = child._parameters.get("weight", None)
+        if weight is None or weight.device.type != "cpu":
+            continue
+        if getattr(state, "offloaded", False):
+            runs_on[id(weight)] = torch.device(state.device)
+        elif isinstance(child, nn.Embedding):
+            runs_on[id(weight)] = None
+    swap = sys.modules.get("unsloth_zoo.block_swap", None)
+    if swap is not None and swap._LIVE_SWAPS:
+        for swapper, block in swap._swapped_blocks_of(module.parameters()):
+            runs_on.update((id(parameter), torch.device(block.home or swapper.device)) for parameter in block.params)
+    return runs_on
+
+
 def _module_spans_devices(module):
     device_map = getattr(module, "hf_device_map", None)
     if isinstance(device_map, Mapping):
@@ -853,7 +872,8 @@ def _module_spans_devices(module):
                     mapped.add(str(value))  # "disk"
         if len(mapped) > 1:
             return True
-    devices = {parameter.device for parameter in module.parameters()}
+    runs_on = _gpu_of_weights_in_ram(module)
+    devices = {runs_on.get(id(parameter), parameter.device) for parameter in module.parameters()} - {None}
     devices.update(buffer.device for buffer in module.buffers())
     return len(devices) > 1
 
@@ -972,6 +992,9 @@ def _maskless_causal_arguments(signature, args, kwargs):
     if attention_mask is not None and not bool(attention_mask.all()):
         right_padding = os.environ.get(_SKIP_RIGHT_PADDING_MASK_ENV, "")
         if right_padding == "0":
+            return None
+        # PaliGemma's layers set is_causal = False: without a mask they read later tokens and the padding.
+        if getattr(config, "use_bidirectional_attention", None) in (True, "all"):
             return None
         if not _flash_sdpa_takes_causal(config, embeds):
             return None

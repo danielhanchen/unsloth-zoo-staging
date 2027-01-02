@@ -2,6 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
 import inspect
+import types
 
 import pytest
 import torch
@@ -762,6 +763,78 @@ def test_right_padding_keeps_the_mask_on_a_split_model_by_default(patched, monke
     monkeypatch.setenv("UNSLOTH_SKIP_RIGHT_PADDING_MASK", "1")
     assert model(patched.create_causal_mask, kwargs) is None
     assert misc.CAUSAL_MASK_SKIP_STATS["right_padded"] == before + 1
+
+
+class _OnGpu(torch.nn.Parameter):
+    device = torch.device("cuda", 0)
+
+
+def _two_linears(in_ram):
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2, bias = False), torch.nn.Linear(2, 2, bias = False), torch.nn.Embedding(2, 2))
+    for i, layer in enumerate(model):
+        if i not in in_ram:
+            layer.weight = _OnGpu(torch.zeros(2, 2))
+    return model
+
+
+def test_layers_that_run_on_the_gpu_with_weights_in_ram_do_not_split_a_model(monkeypatch):
+    model = _two_linears(in_ram = (0,))
+    model[0]._unsloth_fp8_lora = types.SimpleNamespace(offloaded = True, device = "cuda:0")
+    assert misc._module_spans_devices(model) is False
+    model[0]._unsloth_fp8_lora.device = "cuda:1"
+    assert misc._module_spans_devices(model) is True
+    from unsloth_zoo import block_swap
+    model = _two_linears(in_ram = (1,))
+    block = types.SimpleNamespace(params = [model[1].weight], home = None)
+    swapper = types.SimpleNamespace(blocks = [block], device = torch.device("cuda", 0))
+    monkeypatch.setattr(block_swap, "_LIVE_SWAPS", [swapper])
+    assert misc._module_spans_devices(model) is False
+    assert misc._module_spans_devices(_two_linears(in_ram = (2,))) is False
+
+
+def test_a_layer_that_runs_on_the_cpu_still_splits_a_model():
+    assert misc._module_spans_devices(_two_linears(in_ram = (1,))) is True
+    model = _two_linears(in_ram = (1,))
+    model[1]._unsloth_fp8_lora = types.SimpleNamespace(offloaded = False, device = "cpu")
+    assert misc._module_spans_devices(model) is True
+    model = _two_linears(in_ram = ())
+    model.hf_device_map = {"0": 0, "1": "cpu"}
+    assert misc._module_spans_devices(model) is True
+
+
+def test_every_layer_of_an_int8_model_runs_without_a_mask(patched, monkeypatch):
+    from transformers import LlamaForCausalLM
+    import transformers.models.llama.modeling_llama as modeling_llama
+    monkeypatch.setattr(modeling_llama, "create_causal_mask", patched.create_causal_mask, raising = False)
+    monkeypatch.setattr(misc, "_flash_sdpa_takes_causal", lambda config, embeds: True)
+    model = LlamaForCausalLM(_config()).train()
+    for child in model.modules():
+        if isinstance(child, torch.nn.Linear):
+            child._unsloth_fp8_lora = types.SimpleNamespace(offloaded = True, device = torch.device("cuda", 0))
+            continue
+        for held in (child._parameters, child._buffers):
+            held.update({name: _OnGpu(t.data, requires_grad = False) for name, t in held.items() if t is not None})
+    masks, sdpa = [], torch.nn.functional.scaled_dot_product_attention
+
+    def record(*args, attn_mask = None, **kwargs):
+        masks.append(attn_mask)
+        return sdpa(*args, attn_mask = attn_mask, **kwargs)
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", record)
+    ids = torch.randint(0, 64, (3, 8))
+    model.model(input_ids = ids, attention_mask = _right_padded(), use_cache = False)
+    assert masks == [None] * model.config.num_hidden_layers
+    masks.clear()
+    monkeypatch.setenv("UNSLOTH_SKIP_RIGHT_PADDING_MASK", "0")
+    model.model(input_ids = ids, attention_mask = _right_padded(), use_cache = False)
+    assert len(masks) == model.config.num_hidden_layers and all(isinstance(mask, torch.Tensor) for mask in masks)
+
+
+@pytest.mark.parametrize("bidirectional, keeps", [(True, True), ("all", True), ("vision", False), (False, False)])
+def test_right_padding_keeps_the_mask_of_layers_that_are_not_causal(patched, monkeypatch, bidirectional, keeps):
+    monkeypatch.setattr(misc, "_flash_sdpa_takes_causal", lambda config, embeds: True)
+    config = _config(use_bidirectional_attention = bidirectional)
+    kwargs = _kwargs(patched, config = config, batch = 3, length = 8, attention_mask = _right_padded())
+    assert isinstance(patched.create_causal_mask(**kwargs), torch.Tensor) is keeps
 
 
 @pytest.mark.parametrize("hf_device_map", [None, {"": 0}, {"model.embed_tokens": 0, "lm_head": "cuda:0"}])
