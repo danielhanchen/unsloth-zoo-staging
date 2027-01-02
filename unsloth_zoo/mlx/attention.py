@@ -1439,7 +1439,7 @@ _GROUPED_PREFILL_SOURCE = r"""
     const auto weight_of = [&](int p) { return tensor(weights[16 * p], extents<int, 32, 16>(), array<int, 2>{1, 32}); };
     auto kf = score.template get_left_input_cooperative_tensor<T, T, float>();
     auto vf = blend.template get_left_input_cooperative_tensor<T, half, float>();
-    #define OUT blend.template get_destination_cooperative_tensor<decltype(vf), decltype(weight_of(0)), float>()
+    #define OUT blend.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(vf)>, metal::remove_addrspace_t<decltype(weight_of(0))>, float>()
     auto o0 = OUT, o1 = OUT;
     #undef OUT
     for (int e = 0; e < 16; ++e) { o0[e] = 0.0f; o1[e] = 0.0f; }
@@ -1456,7 +1456,7 @@ _GROUPED_PREFILL_SOURCE = r"""
             entry[i] = e < entries ? list[e] : 0u;
             token[i] = min(int(entry[i] >> 4) * 4 + (at.y & 3), keys - 1);
         }
-        auto s = score.template get_destination_cooperative_tensor<decltype(kf), decltype(query_of(0)), float>();
+        auto s = score.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(kf)>, metal::remove_addrspace_t<decltype(query_of(0))>, float>();
         for (int e = 0; e < 16; ++e) s[e] = 0.0f;
         _Pragma("clang loop unroll(full)")
         for (int c = 0; c < D; c += 16) {

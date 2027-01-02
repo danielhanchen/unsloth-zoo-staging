@@ -2401,7 +2401,7 @@ _GATED_DELTA_BLOCK_SCAN_SOURCE = r"""
     auto low = outer.template get_left_input_cooperative_tensor<InT, InT, float>();
     auto grown = update.template get_left_input_cooperative_tensor<InT, InT, float>();
     auto grown_low = update.template get_left_input_cooperative_tensor<InT, InT, float>();
-    #define STATE update.template get_destination_cooperative_tensor<decltype(grown), decltype(keys_of(steps)), float>()
+    #define STATE update.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(grown)>, metal::remove_addrspace_t<decltype(keys_of(steps))>, float>()
     auto s0 = STATE, s1 = STATE, s2 = STATE, s3 = STATE;
     #undef STATE
     const auto each = [&](auto fn) __attribute__((always_inline)) { fn(0, s0); fn(1, s1); fn(2, s2); fn(3, s3); };
@@ -2414,7 +2414,7 @@ _GATED_DELTA_BLOCK_SCAN_SOURCE = r"""
         const device InT* block = steps + (cell * Hk + hk) * (2 * B * Dk);
         const device InT* part = coef + (cell * Hv + hv) * (4 * B * B);
         const device float* reach = decay + (cell * Hv + hv) * B;
-        auto sums = outer.template get_destination_cooperative_tensor<decltype(high), decltype(rows_of(steps)), float>();
+        auto sums = outer.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(high)>, metal::remove_addrspace_t<decltype(rows_of(steps))>, float>();
         for (int e = 0; e < 16; ++e) sums[e] = 0.0f;
         each([&](int g, thread auto& s) __attribute__((always_inline)) {
             for (int h = 0; h < 2; ++h) {
@@ -2426,7 +2426,7 @@ _GATED_DELTA_BLOCK_SCAN_SOURCE = r"""
         });
         // Residuals against the state before the block.
         const float4 a = *(const device float4*)(reach + at.x);
-        auto solved = outer.template get_destination_cooperative_tensor<decltype(high), decltype(solved_by(coef)), float>();
+        auto solved = outer.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(high)>, metal::remove_addrspace_t<decltype(solved_by(coef))>, float>();
         for (int e = 0; e < 16; ++e) solved[e] = 0.0f;
         for (int i = 0; i < 2; ++i) for (int j = 0; j < 4; ++j) {
             const int t = t0 + at.x + j;
