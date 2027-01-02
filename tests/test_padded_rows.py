@@ -290,3 +290,27 @@ def test_a_packed_set_for_evaluate_without_its_unused_mask(monkeypatch):
     rows = _table([{**row, "completion_mask": row["attention_mask"]} for row in _padded()])
     du.sft_prepare_dataset(trainer, rows, _tokenizer(), args, True, None, "eval")
     assert packed[0]["input_ids"][:] == TEXTS and packed[0]["labels"][:] == TEXTS and "completion_mask" not in packed[0].column_names
+
+
+@pytest.mark.parametrize("mask", [False, True])
+def test_a_stream_with_known_columns_is_read_once_to_be_prepared(mask):
+    reads = []
+
+    def rows():
+        reads.append(1)
+        yield from [{**row, "completion_mask": [1] * WIDTH} for row in _padded(mask = mask)]
+
+    tokenizer = _tokenizer()
+    collator = DataCollatorForLanguageModeling(SimpleNamespace(mask_token = "<m>", pad_token = "<pad>"), mlm = False)
+    stream = datasets.IterableDataset.from_generator(rows)
+    given = list(next(iter(stream)))
+    stream._unsloth_columns, reads[:] = list(given), []  # as Unsloth's trainers leave it
+    made = drop_padding(stream, tokenizer, collator, completion_only = False)
+    assert not reads
+    if mask: assert made._unsloth_columns == [name for name in given if name != "completion_mask"] == list(next(iter(made)))
+    else: assert made is stream
+    reads.clear()
+    args = SimpleNamespace(max_length = WIDTH, dataset_text_field = "text", dataset_num_proc = None, packing = False)
+    trainer = SimpleNamespace(model = None, _tokenizer = None, data_collator = None)
+    du.sft_prepare_dataset(trainer, made, tokenizer, args, False, None, "train")
+    assert len(reads) == 1

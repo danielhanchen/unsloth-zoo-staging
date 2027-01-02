@@ -3733,9 +3733,11 @@ pass
 
 def _without_empty_columns(dataset, text_field):
     # All Unsloth Zoo code licensed under LGPLv3
+    tokenized = {"input_ids", "labels"}
+    if tokenized & set(getattr(dataset, "_unsloth_columns", None) or ()): return dataset
     # A copy: a generator may hand out the user's own rows.
     first = dict(next(iter(dataset), {}))
-    if "input_ids" in first or "labels" in first: return dataset
+    if tokenized & set(first): return dataset
     has = lambda name: first.get(name) is not None
     pair = ["prompt", "completion"]
     if text_field in ("messages", "conversations") and has(text_field) and all(name in first and not has(name) for name in pair):
@@ -4630,7 +4632,7 @@ def sft_prepare_dataset(
     if formatting_func is None: dataset = _without_empty_columns(dataset, dataset_text_field)
     from_other_keys = False
     # A list of the set would follow PYTHONHASHSEED and miss the datasets cache.
-    _first_row = next(iter(dataset))
+    _first_row, _first_row_of = next(iter(dataset)), dataset
     source_column_names = list(_first_row.keys())
     column_names = set(source_column_names)
     _named = _first_row.get(dataset_text_field) if dataset_text_field in ("messages", "conversations") else None
@@ -5161,7 +5163,8 @@ def sft_prepare_dataset(
             dataset = drop_padding(
                 dataset, processing_class, self.data_collator, bool(completion_only_loss), not getattr(args, "remove_unused_columns", True),
             )
-    column_names = set(next(iter(dataset), {}).keys())
+    if dataset is not _first_row_of:
+        column_names = set(getattr(dataset, "_unsloth_columns", None) or next(iter(dataset), {}).keys())
     used_column_names = [x for x in used_column_names if x in column_names or x not in ("completion_mask", "assistant_masks")]
     # Labels made above still need the masks; those of the caller do not.
     own_labels = "labels" in column_names and "labels" not in used_column_names

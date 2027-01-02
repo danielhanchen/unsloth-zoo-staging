@@ -36,13 +36,13 @@ def _for_collator(dataset, names, collator, completion_only, keeps_columns):
     """Without the unread masks that Transformers' collators cannot pad; None if another such column stays."""
     from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq
     from .dataset_utils import _same_length
-    if collator.__class__ not in (DataCollatorForLanguageModeling, DataCollatorForSeq2Seq): return dataset
+    if collator.__class__ not in (DataCollatorForLanguageModeling, DataCollatorForSeq2Seq): return dataset, []
     read = () if "labels" in names else _MASK_COLUMNS if completion_only else _MASK_COLUMNS[1:]
     if keeps_columns:
         row = next(iter(dataset), None)
-        if row and any(_same_length(row.get(name), len(row["input_ids"])) for name in names if name not in _PADDED_COLUMNS + read): return None
+        if row and any(_same_length(row.get(name), len(row["input_ids"])) for name in names if name not in _PADDED_COLUMNS + read): return None, []
     unread = [name for name in _MASK_COLUMNS if name in names and name not in read]
-    return dataset.remove_columns(unread) if unread else dataset
+    return (dataset.remove_columns(unread) if unread else dataset), unread
 
 
 class _Padding:
@@ -228,18 +228,22 @@ def drop_padding(dataset, processing_class, collator = None, completion_only = T
         made = {name: drop_padding(rows, processing_class, collator, completion_only, keeps_columns) for name, rows in dataset.items()}
         return dataset if all(made[name] is rows for name, rows in dataset.items()) else made
     if not isinstance(dataset, (Dataset, IterableDataset)): return dataset
-    names = dataset.column_names or list(next(iter(dataset), {}))
+    # Unsloth's trainers remember the columns: a shuffled stream fills its whole buffer for one row.
+    names = dataset.column_names or vars(dataset).get("_unsloth_columns") or list(next(iter(dataset), {}))
     # `seq_lengths` counts the tokens of packed rows, and pictures or sound belong to fixed places.
     if "input_ids" not in names or "seq_lengths" in names or any(media in name for name in names for media in _MEDIA_INPUTS): return dataset
-    given, dataset = dataset, _for_collator(dataset, names, collator, completion_only, keeps_columns)
+    given = dataset
+    dataset, unread = _for_collator(dataset, names, collator, completion_only, keeps_columns)
     if dataset is None: return given
     padding = _Padding(getattr(processing_class, "tokenizer", None) or processing_class)
     if isinstance(dataset, IterableDataset):
         if "attention_mask" not in names: return given
         features = None if dataset.features is None else _with_any_length(dataset.features)
-        return dataset.map(
+        cut = dataset.map(
             _drop_batch, batched = True, batch_size = _iterable_batch_size(dataset), fn_kwargs = {"padding": padding}, features = features,
         )
+        if cut.column_names is None: cut._unsloth_columns = [name for name in names if name not in unread]
+        return cut
     if dataset._format_type == "custom" or len(dataset) == 0: return given
     with rank_zero_first(dataset):
         # Inside, so that every process meets the others, also when only one of them has padded rows.
