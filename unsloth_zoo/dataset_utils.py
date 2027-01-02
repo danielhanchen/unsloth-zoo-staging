@@ -3731,12 +3731,18 @@ def _refuse_filled(row, names):
 pass
 
 
-def _without_empty_columns(dataset, text_field):
+def _known_columns(dataset):
+    if isinstance(dataset, IterableDataset) and dataset.column_names is not None:
+        return dataset.column_names
+    return (getattr(dataset, "__dict__", None) or {}).get("_unsloth_columns")
+
+
+def _without_empty_columns(dataset, text_field, first = None):
     # All Unsloth Zoo code licensed under LGPLv3
     tokenized = {"input_ids", "labels"}
-    if tokenized & set(getattr(dataset, "_unsloth_columns", None) or ()): return dataset
+    if tokenized & set(_known_columns(dataset) or ()): return dataset
     # A copy: a generator may hand out the user's own rows.
-    first = dict(next(iter(dataset), {}))
+    first = dict(next(iter(dataset), {}) if first is None else first)
     if tokenized & set(first): return dataset
     has = lambda name: first.get(name) is not None
     pair = ["prompt", "completion"]
@@ -4051,8 +4057,12 @@ def _cut_tokenized_rows(dataset, column_names, args, cap, targets):
     target_kwargs = {"cap": cap, "targets": targets}
     if isinstance(dataset, IterableDataset):
         if dataset.__dict__.get("_unsloth_truncated_to", cap + 1) <= cap: return dataset
+        known = _known_columns(dataset)
         dataset = dataset.map(_cut_token_row, fn_kwargs = fn_kwargs)
-        return dataset.filter(_cut_row_has_target, fn_kwargs = target_kwargs) if targets else dataset
+        if targets: dataset = dataset.filter(_cut_row_has_target, fn_kwargs = target_kwargs)
+        if dataset.column_names is None:
+            dataset._unsloth_columns = list(known) if known is not None else list(column_names)
+        return dataset
     if not isinstance(dataset, Dataset) or dataset._format_type == "custom": return dataset
     longest = _longest_token_row(dataset)
     if longest is None or longest <= cap: return dataset
@@ -4585,7 +4595,7 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
-    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn, _without_empty_columns, _without_tensors
+    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn, _known_columns, _without_empty_columns, _without_tensors
     from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks, _init_data_collator
     from unsloth_zoo.dataset_utils import _fit_training_collator
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
@@ -4629,14 +4639,29 @@ def sft_prepare_dataset(
     do_prompt_completion = False
     do_messages = False
 
-    if formatting_func is None: dataset = _without_empty_columns(dataset, dataset_text_field)
     from_other_keys = False
     # A list of the set would follow PYTHONHASHSEED and miss the datasets cache.
-    _first_row, _first_row_of = next(iter(dataset)), dataset
-    source_column_names = list(_first_row.keys())
-    column_names = set(source_column_names)
-    _named = _first_row.get(dataset_text_field) if dataset_text_field in ("messages", "conversations") else None
-    has_text = dataset_text_field in column_names and not (isinstance(_named, list) and _named and isinstance(_named[0], dict))
+    _known = _known_columns(dataset)
+    if _known is not None and ("labels" in _known or "input_ids" in _known):
+        _first_row, _first_row_of = None, dataset
+        source_column_names = list(_known)
+        column_names = set(source_column_names)
+        has_text = False
+    else:
+        _first_row = next(iter(dataset))
+        if formatting_func is None:
+            _cleaned = _without_empty_columns(dataset, dataset_text_field, _first_row)
+            if _cleaned is not dataset:
+                dataset = _cleaned
+                _first_row = next(iter(dataset))
+        _first_row_of = dataset
+        source_column_names = list(_first_row.keys())
+        column_names = set(source_column_names)
+        if isinstance(dataset, IterableDataset) and dataset.column_names is None and "_unsloth_columns" not in (getattr(dataset, "__dict__", None) or {}):
+            try: dataset._unsloth_columns = list(source_column_names)
+            except AttributeError: pass
+        _named = _first_row.get(dataset_text_field) if dataset_text_field in ("messages", "conversations") else None
+        has_text = dataset_text_field in column_names and not (isinstance(_named, list) and _named and isinstance(_named[0], dict))
     used_column_names = ["input_ids"]
     if "attention_mask" in column_names:
         used_column_names.append("attention_mask")
@@ -4657,13 +4682,13 @@ def sft_prepare_dataset(
         used_column_names.append("completion_mask")
     elif (not has_text or getattr(args, "assistant_only_loss", False)) and \
         formatting_func is None and "messages" in column_names and \
-        isinstance(_first_messages := next(iter(dataset))["messages"], list) and \
+        isinstance(_first_messages := _first_row["messages"], list) and \
         len(_first_messages) != 0 and isinstance(_first_messages[0], dict) and \
         ("role" in _first_messages[0] or "from" in _first_messages[0] and "value" in _first_messages[0]):
         # Text columns carry no assistant masks, so assistant_only_loss prefers "messages".
         do_messages = True
     elif not has_text and formatting_func is None and "messages" not in column_names and \
-        _first_conversation_turn(next(iter(dataset))) is not None:
+        _first_conversation_turn(_first_row) is not None:
         dataset = _conversations_as_messages(dataset, getattr(args, "dataset_num_proc", None))
         source_column_names = list(next(iter(dataset)).keys())
         column_names = set(source_column_names)
@@ -4696,11 +4721,11 @@ def sft_prepare_dataset(
                     f"`{dataset_text_field}` column is used, because the function {_reason}."
                 )
                 do_formatting_func = False
-                test_text = next(iter(dataset))[dataset_text_field]
+                test_text = _first_row[dataset_text_field]
                 if isinstance(test_text, (list, tuple)):
                     test_text = test_text[0] if len(test_text) != 0 else None
         elif do_prompt_completion:
-            _first_ex = next(iter(dataset))
+            _first_ex = _first_row
             try:
                 from trl import is_conversational as _sft_is_conversational
             except ImportError:
@@ -4725,7 +4750,7 @@ def sft_prepare_dataset(
             test_text = None
         else:
             # No [0] on a str: that is its first character, so startswith(bos_token) would never match.
-            test_text = next(iter(dataset))[dataset_text_field]
+            test_text = _first_row[dataset_text_field]
             if isinstance(test_text, (list, tuple)):
                 test_text = test_text[0] if len(test_text) != 0 else None
 
@@ -5164,7 +5189,8 @@ def sft_prepare_dataset(
                 dataset, processing_class, self.data_collator, bool(completion_only_loss), not getattr(args, "remove_unused_columns", True),
             )
     if dataset is not _first_row_of:
-        column_names = set(getattr(dataset, "_unsloth_columns", None) or next(iter(dataset), {}).keys())
+        _after = _known_columns(dataset)
+        column_names = set(next(iter(dataset), {}).keys() if _after is None else _after)
     used_column_names = [x for x in used_column_names if x in column_names or x not in ("completion_mask", "assistant_masks")]
     # Labels made above still need the masks; those of the caller do not.
     own_labels = "labels" in column_names and "labels" not in used_column_names
@@ -5205,20 +5231,31 @@ def sft_prepare_dataset(
             if keep_masks and collator is None:
                 collator = _init_data_collator(self)
             keep_masks = keep_masks and trl_collator_ignores_labels(collator)
+            _before_labels = _known_columns(dataset)
             dataset = dataset.map(
                 _build_labels_batched if label_kwargs.get("batched") else _build_labels,
                 remove_columns = [] if keep_masks else mask_columns, **label_kwargs,
             )
             if not keep_masks:
                 used_column_names = [x for x in used_column_names if x not in mask_columns]
+                column_names -= set(mask_columns)
             if not own_labels: used_column_names = used_column_names + ["labels"]
             column_names.add("labels")
+            if isinstance(dataset, IterableDataset) and dataset.column_names is None:
+                _cols = [c for c in (_before_labels if _before_labels is not None else column_names) if keep_masks or c not in mask_columns]
+                if "labels" not in _cols: _cols.append("labels")
+                dataset._unsloth_columns = _cols
     pass
     if getattr(self, "data_collator", None) is not None:
+        _before_fit = _known_columns(dataset)
         dataset, labelled = _fit_training_collator(self, dataset, "labels" in column_names)
         if labelled:
             used_column_names.append("labels")
             column_names.add("labels")
+            if isinstance(dataset, IterableDataset) and dataset.column_names is None:
+                _cols = list(_before_fit if _before_fit is not None else column_names)
+                if "labels" not in _cols: _cols.append("labels")
+                dataset._unsloth_columns = _cols
     pass
     if not do_tokenize and not packing:
         from unsloth_zoo.dataset_utils import _cut_tokenized_rows

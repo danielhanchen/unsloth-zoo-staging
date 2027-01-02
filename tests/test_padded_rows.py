@@ -293,7 +293,7 @@ def test_a_packed_set_for_evaluate_without_its_unused_mask(monkeypatch):
 
 
 @pytest.mark.parametrize("mask", [False, True])
-def test_a_stream_with_known_columns_is_read_once_to_be_prepared(mask):
+def test_a_stream_with_known_columns_is_not_read_to_be_prepared(mask):
     reads = []
 
     def rows():
@@ -307,10 +307,97 @@ def test_a_stream_with_known_columns_is_read_once_to_be_prepared(mask):
     stream._unsloth_columns, reads[:] = list(given), []  # as Unsloth's trainers leave it
     made = drop_padding(stream, tokenizer, collator, completion_only = False)
     assert not reads
-    if mask: assert made._unsloth_columns == [name for name in given if name != "completion_mask"] == list(next(iter(made)))
+    want_cols = [name for name in given if name != "completion_mask"]
+    if mask: assert made._unsloth_columns == want_cols == list(next(iter(made)))
     else: assert made is stream
     reads.clear()
     args = SimpleNamespace(max_length = WIDTH, dataset_text_field = "text", dataset_num_proc = None, packing = False)
-    trainer = SimpleNamespace(model = None, _tokenizer = None, data_collator = None)
-    du.sft_prepare_dataset(trainer, made, tokenizer, args, False, None, "train")
+    trainer = SimpleNamespace(model = None, _tokenizer = None, data_collator = collator, completion_only_loss = False)
+    prepared = du.sft_prepare_dataset(trainer, made, tokenizer, args, False, None, "train")
+    assert not reads
+    assert prepared._unsloth_columns == (want_cols if mask else given) == list(next(iter(prepared)))
+
+
+def test_a_shuffled_stream_with_schema_or_unknown_columns_minimizes_reads():
+    reads = []
+
+    def gen():
+        reads.append(1)
+        yield from [{**row, "completion_mask": [1] * WIDTH} for row in _padded()]
+
+    tokenizer = _tokenizer()
+    collator = DataCollatorForSeq2Seq(None)
+    args = SimpleNamespace(max_length = WIDTH, dataset_text_field = "text", dataset_num_proc = None, packing = False, remove_unused_columns = True)
+    trainer = SimpleNamespace(model = None, _tokenizer = None, data_collator = collator, completion_only_loss = False)
+
+    feats = datasets.Features({
+        "input_ids": datasets.Sequence(datasets.Value("int64")),
+        "source": datasets.Value("string"),
+        "parts": datasets.Sequence(datasets.Value("int64")),
+        "attention_mask": datasets.Sequence(datasets.Value("int64")),
+        "completion_mask": datasets.Sequence(datasets.Value("int64")),
+    })
+    want_cols = ["input_ids", "source", "parts", "attention_mask", "labels"]
+    hub_stream = datasets.IterableDataset.from_generator(gen, features = feats).shuffle(seed = 1, buffer_size = 4)
+    out = du.sft_prepare_dataset(trainer, hub_stream, tokenizer, args, False, None, "eval")
+    assert not reads
+    assert out._unsloth_columns == want_cols
+    rows_out = list(out)
+    assert list(rows_out[0]) == want_cols
+    assert sorted(row["input_ids"] for row in rows_out) == TEXTS
+
+    reads.clear()
+    uncached = datasets.IterableDataset.from_generator(gen).shuffle(seed = 1, buffer_size = 4)
+    out2 = du.sft_prepare_dataset(trainer, uncached, tokenizer, args, False, None, "eval")
     assert len(reads) == 1
+    assert out2._unsloth_columns == want_cols
+    rows_out2 = list(out2)
+    assert list(rows_out2[0]) == want_cols
+    assert sorted(row["input_ids"] for row in rows_out2) == TEXTS
+
+    reads.clear()
+    trainer_co = SimpleNamespace(model = None, _tokenizer = None, data_collator = collator, completion_only_loss = True)
+    co_stream = datasets.IterableDataset.from_generator(gen, features = feats).shuffle(seed = 1, buffer_size = 4)
+    out3 = du.sft_prepare_dataset(trainer_co, co_stream, tokenizer, args, False, None, "train")
+    assert not reads
+    rows_out3 = list(out3)
+    assert out3._unsloth_columns == list(rows_out3[0])
+    assert "labels" in out3._unsloth_columns
+    assert sorted(row["input_ids"] for row in rows_out3) == TEXTS
+
+
+@pytest.mark.parametrize("mask", [False, True])
+def test_keeps_columns_skips_read_when_no_extra_column_can_block(mask):
+    reads = []
+
+    def gen():
+        reads.append(1)
+        for text in TEXTS:
+            fill = WIDTH - len(text)
+            row = {"input_ids": text + [PAD] * fill}
+            if mask: row["attention_mask"] = [1] * len(text) + [0] * fill
+            else: row["source"] = "a"
+            yield row
+
+    stream = datasets.IterableDataset.from_generator(gen)
+    stream._unsloth_columns = ["input_ids", "attention_mask"] if mask else ["input_ids", "source"]
+    made = drop_padding(stream, _tokenizer(), DataCollatorForSeq2Seq(None), completion_only = False, keeps_columns = True)
+    assert not reads
+    if mask: assert [row["input_ids"] for row in made] == TEXTS
+    else: assert made is stream
+
+
+def test_wrapper_getattr_does_not_inherit_inner_unsloth_columns():
+    inner = datasets.IterableDataset.from_generator(lambda: iter(_padded()))
+    inner._unsloth_columns = ["input_ids", "attention_mask"]
+    backing = _table([{"messages": [{"role": "user", "content": "hi"}], "prompt": None, "completion": None}])
+
+    class Wrapper:
+        def __getattr__(self, name): return getattr(inner, name) if hasattr(inner, name) else getattr(backing, name)
+        def __iter__(self): return iter(backing)
+        def remove_columns(self, cols): return backing.remove_columns(cols)
+        @property
+        def data(self): return backing.data
+
+    cleaned = du._without_empty_columns(Wrapper(), "messages")
+    assert cleaned.column_names == ["messages"]
